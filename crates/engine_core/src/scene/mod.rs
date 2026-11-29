@@ -1,13 +1,16 @@
 //! Ordered scene hierarchy with ECS-owned node and sprite components.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use hecs::{Entity, World};
 use serde::{Deserialize, Serialize};
 
 use crate::{assets::AssetId, ecs::EntityId};
+mod clip;
+mod design_layout;
 mod prefab;
+pub use clip::Clip;
 pub mod spatial;
 pub use prefab::{NodePool, Prefab, PrefabNode};
 
@@ -175,6 +178,9 @@ pub struct NodeState {
     /// Fixed tick sampled by procedural draw geometry.
     #[serde(skip)]
     pub draw_tick: u64,
+    /// Combined clipping bounds of ancestors of this node.
+    #[serde(skip)]
+    pub clip: Option<Arc<Clip>>,
     /// Stable node handle.
     pub id: EntityId,
     /// Parent, if any.
@@ -384,6 +390,11 @@ impl Scene {
         Ok(self.world.insert_one(self.entity(id)?, sprite)?)
     }
 
+    /// Returns the node's optional visual overrides.
+    pub(crate) fn appearance(&self, id: EntityId) -> Result<Option<SpriteAppearance>> {
+        Ok(self.node(id)?.appearance)
+    }
+
     /// Replaces the node's optional visual overrides.
     pub fn set_appearance(
         &mut self,
@@ -549,22 +560,35 @@ impl Scene {
     pub fn snapshot(&self) -> Result<Vec<NodeState>> {
         let mut states = Vec::new();
         let mut visibility = BTreeMap::new();
+        let mut clips = BTreeMap::<EntityId, Arc<Clip>>::new();
         self.walk(
             &self.roots,
             |id, node, world| {
-                let sprite = self
-                    .world
-                    .get::<&Sprite>(self.entity(id)?)
-                    .ok()
-                    .as_deref()
-                    .copied();
+                let entity = self.entity(id)?;
+                let sprite = self.world.get::<&Sprite>(entity).ok().as_deref().copied();
                 let visible = node.appearance.is_none_or(|style| style.active)
                     && node
                         .parent
                         .is_none_or(|parent| visibility.get(&parent).copied().unwrap_or(true));
                 visibility.insert(id, visible);
+                let inherited = node.parent.and_then(|parent| clips.get(&parent)).cloned();
+                let visual = self.world.get::<&crate::save::visual::Visual>(entity).ok();
+                if let Some(crate::save::visual::Visual::Design(design)) = visual.as_deref()
+                    && design.clips_content
+                    && design.kind.is_container()
+                {
+                    let corners = node
+                        .appearance
+                        .unwrap_or_default()
+                        .corners(design.size)
+                        .map(|corner| world.point(corner));
+                    clips.insert(id, Arc::new(Clip::frame(corners, inherited.as_deref())));
+                } else if let Some(clip) = &inherited {
+                    clips.insert(id, Arc::clone(clip));
+                }
                 states.push(NodeState {
                     draw_tick: 0,
+                    clip: inherited,
                     id,
                     name: node.name.clone(),
                     parent: node.parent,
@@ -662,9 +686,14 @@ pub struct Camera2D {
 
 impl Camera2D {
     /// Returns pixels per world unit along each axis.
-    pub fn scale(self, [width, height]: [u32; 2]) -> [f32; 2] {
-        let x = width as f32 / self.design_size[0];
-        let y = height as f32 / self.design_size[1];
+    pub fn scale(self, viewport: [u32; 2]) -> [f32; 2] {
+        self.scale_for_size(viewport.map(|axis| axis as f32))
+    }
+
+    /// Returns design scale using the exact size of an editor or device viewport.
+    pub fn scale_for_size(self, [width, height]: [f32; 2]) -> [f32; 2] {
+        let x = width / self.design_size[0];
+        let y = height / self.design_size[1];
         match self.fit {
             Fit::Contain => [x.min(y); 2],
             Fit::Cover => [x.max(y); 2],
