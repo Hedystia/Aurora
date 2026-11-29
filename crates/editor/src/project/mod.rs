@@ -18,6 +18,7 @@ use engine_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(super) mod alignment;
 mod jumpy;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,9 +324,31 @@ impl Project {
     }
 
     pub fn remove(&mut self, id: usize) -> Result<()> {
-        ensure!(id < self.document.nodes.len(), "Unknown node");
-        ensure!(!(self.prefab && id == 0), "Cannot remove the prefab root");
-        self.reorder(&self.subtree(id));
+        self.remove_nodes(std::iter::once(id))
+    }
+
+    /// Removes the primary or group selection and their descendants in one edit.
+    pub(super) fn remove_selection(&mut self) -> Result<()> {
+        let indices = if self.group_selection.is_empty() {
+            self.selected.into_iter().collect()
+        } else {
+            self.group_selection.clone()
+        };
+        self.remove_nodes(indices)
+    }
+
+    /// Validates every requested root before rebuilding scene indices and references.
+    fn remove_nodes(&mut self, indices: impl IntoIterator<Item = usize>) -> Result<()> {
+        let mut removed = BTreeSet::new();
+        for id in indices {
+            ensure!(id < self.document.nodes.len(), "Unknown node");
+            ensure!(!(self.prefab && id == 0), "Cannot remove the prefab root");
+            removed.insert(id);
+        }
+        if !removed.is_empty() {
+            self.include_descendants(&mut removed);
+            self.reorder(&removed);
+        }
         Ok(())
     }
 
@@ -350,7 +373,7 @@ impl Project {
             return sprite.size;
         }
         match &node.visual {
-            Some(engine_core::save::visual::Visual::Design(design)) => design.size,
+            Some(engine_core::save::visual::Visual::Design(design)) => design.layout_size(),
             Some(engine_core::save::visual::Visual::NineSlice { size, .. }) => {
                 [size[0] as f32, size[1] as f32]
             }
@@ -364,167 +387,139 @@ impl Project {
         }
     }
 
+    /// Returns the authored dimensions of a design visual.
+    pub(super) fn design_size(&self, index: usize) -> Option<[f32; 2]> {
+        let Some(engine_core::save::visual::Visual::Design(design)) =
+            self.document.nodes.get(index)?.visual.as_ref()
+        else {
+            return None;
+        };
+        Some(design.size)
+    }
+
+    /// Resizes a design visual, updating its children's constraints and layout.
+    pub(super) fn resize_design(&mut self, index: usize, size: [f32; 2]) -> bool {
+        let Some(engine_core::save::visual::Visual::Design(design)) = self
+            .document
+            .nodes
+            .get_mut(index)
+            .and_then(|node| node.visual.as_mut())
+        else {
+            return false;
+        };
+        let size = size.map(|value| value.clamp(1.0, 4096.0));
+        if design.size == size {
+            return false;
+        }
+        let previous = std::mem::replace(&mut design.size, size);
+        self.design_size_changed(index, previous);
+        self.changed();
+        true
+    }
+
+    /// Updates direct child constraints after an authored size edit.
+    pub(super) fn design_size_changed(&mut self, index: usize, previous: [f32; 2]) {
+        use engine_core::save::visual::{
+            Visual,
+            design::{Bounds, constrain_resize},
+        };
+
+        let parent = &self.document.nodes[index];
+        let Some(Visual::Design(design)) = &parent.visual else {
+            return;
+        };
+        if previous != design.size && design.kind.is_container() && !design.layout.enabled {
+            let appearance = parent.appearance.unwrap_or_default();
+            let previous = Bounds::at_origin(previous, appearance, Default::default());
+            let current = Bounds::at_origin(design.size, appearance, Default::default());
+            for child in &mut self.document.nodes {
+                if child.parent != Some(index) || child.spatial.is_some() {
+                    continue;
+                }
+                let constraints = match &child.visual {
+                    Some(Visual::Design(design)) => design.constraints,
+                    _ => Default::default(),
+                };
+                child.transform = constrain_resize(
+                    previous,
+                    current,
+                    Self::node_size(child),
+                    child.appearance.unwrap_or_default(),
+                    constraints,
+                    child.transform,
+                );
+            }
+        }
+        self.reflow_design(index);
+    }
+
+    /// Refreshes auto layout after editing a design node or a child of a container.
+    pub(super) fn reflow_design(&mut self, index: usize) {
+        if let Some(parent) = self.document.nodes[index].parent {
+            self.apply_auto_layout(parent);
+        }
+        self.apply_auto_layout(index);
+    }
+
     /// Applies a frame's auto layout to its direct children.
     pub(super) fn apply_auto_layout(&mut self, index: usize) {
-        let Some(layout) = self
+        use engine_core::save::visual::{Visual, design::Bounds};
+
+        let Some(parent) = self.document.nodes.get(index) else {
+            return;
+        };
+        let Some(Visual::Design(design)) = &parent.visual else {
+            return;
+        };
+        if !design.layout.enabled || !design.kind.is_container() {
+            return;
+        }
+        let layout = design.layout;
+        let wrap = layout.wrap_width(design.size[0]);
+        let parent = Bounds::at_origin(
+            design.size,
+            parent.appearance.unwrap_or_default(),
+            Default::default(),
+        );
+        let mut children = self
             .document
             .nodes
-            .get(index)
-            .and_then(|node| match &node.visual {
-                Some(engine_core::save::visual::Visual::Design(design)) => {
-                    design.layout.enabled.then_some(design.layout)
-                }
-                _ => None,
-            })
-        else {
-            return;
-        };
-        let parent_size = Self::node_size(&self.document.nodes[index]);
-        let children: Vec<usize> = self
-            .document
-            .nodes
+            .iter_mut()
+            .filter(|node| node.parent == Some(index) && node.spatial.is_none())
+            .collect::<Vec<_>>();
+        let bounds = children
             .iter()
-            .enumerate()
-            .filter(|(_, node)| node.parent == Some(index))
-            .map(|(child, _)| child)
-            .collect();
-        if children.is_empty() {
-            return;
-        }
-        // A frame's origin is its centre, and each child sprite is centred on
-        // its own origin. Positions are therefore in frame-local coordinates
-        // starting at the frame's top-left corner, not at its centre.
-        let left = -parent_size[0] * 0.5;
-        let top = -parent_size[1] * 0.5;
-        let mut cursor = if layout.horizontal {
-            left + layout.padding[0]
-        } else {
-            top + layout.padding[1]
-        };
-        for child in children {
-            let size = Self::node_size(&self.document.nodes[child]);
-            // Bind design text to the frame width so longer strings wrap and
-            // shrink instead of overflowing the styled layout.
-            if let Some(engine_core::save::visual::Visual::Design(design)) =
-                &mut self.document.nodes[child].visual
-                && design.kind == engine_core::save::visual::design::DesignKind::Text
-            {
-                design.text_wrap =
-                    (parent_size[0] - layout.padding[0] - layout.padding[2]).max(1.0);
-            }
-            let node = &mut self.document.nodes[child].transform;
-            if layout.horizontal {
-                let usable = parent_size[1] - layout.padding[1] - layout.padding[3] - size[1];
-                let cross = top + layout.padding[1] + usable.max(0.0) * layout.align;
-                node.position = [cursor + size[0] * 0.5, cross + size[1] * 0.5];
-                cursor += size[0] + layout.gap;
-            } else {
-                let usable = parent_size[0] - layout.padding[0] - layout.padding[2] - size[0];
-                let cross = left + layout.padding[0] + usable.max(0.0) * layout.align;
-                node.position = [cross + size[0] * 0.5, cursor + size[1] * 0.5];
-                cursor += size[1] + layout.gap;
-            }
-        }
-        self.changed();
-    }
-
-    /// Centres the selected node in its parent, or on the design/3D origin.
-    pub(super) fn center_selection(&mut self, in_parent: bool) {
-        let Some(index) = self.selected else {
-            return;
-        };
-        if in_parent && self.document.nodes[index].parent.is_none() {
-            return;
-        }
-        self.document.nodes[index].transform.position = [0.0; 2];
-        if let Some(spatial) = &mut self.document.nodes[index].spatial {
-            spatial.position = [0.0; 3];
-        }
-        if !in_parent {
-            self.apply_auto_layout(index);
-        }
-        self.changed();
-    }
-
-    /// Aligns the group selection on one axis.
-    pub(super) fn align_selection(&mut self, horizontal: bool, align_end: bool, center: bool) {
-        let indices: Vec<usize> = self.group_selection.iter().copied().collect();
-        if indices.len() < 2 {
-            return;
-        }
-        let axis = usize::from(!horizontal);
-        let mut bounds: Vec<(usize, f32, f32)> = indices
-            .iter()
-            .map(|&index| {
-                let position = self.document.nodes[index].transform.position[axis];
-                let size = Self::node_size(&self.document.nodes[index])[axis];
-                (index, position - size * 0.5, position + size * 0.5)
+            .map(|child| {
+                let size = match &child.visual {
+                    Some(Visual::Design(design)) => design.layout_size_for_width(wrap),
+                    _ => Self::node_size(child),
+                };
+                Bounds::at_origin(size, child.appearance.unwrap_or_default(), child.transform)
             })
-            .collect();
-        let target = if center {
-            let low = bounds
-                .iter()
-                .map(|(_, low, _)| *low)
-                .fold(f32::INFINITY, f32::min);
-            let high = bounds
-                .iter()
-                .map(|(_, _, high)| *high)
-                .fold(f32::NEG_INFINITY, f32::max);
-            (low + high) * 0.5
-        } else if align_end {
-            bounds
-                .iter()
-                .map(|(_, _, high)| *high)
-                .fold(f32::NEG_INFINITY, f32::max)
-        } else {
-            bounds
-                .iter()
-                .map(|(_, low, _)| *low)
-                .fold(f32::INFINITY, f32::min)
-        };
-        for (index, low, high) in &mut bounds {
-            let size = *high - *low;
-            let position = if center || align_end {
-                target - size * 0.5
-            } else {
-                target + size * 0.5
-            };
-            self.document.nodes[*index].transform.position[axis] = position;
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for (child, position) in children.iter_mut().zip(layout.positions(parent, bounds)) {
+            changed |= child.transform.position != position;
+            child.transform.position = position;
         }
-        self.changed();
-    }
-
-    /// Evenly distributes the group selection on one axis.
-    pub(super) fn distribute_selection(&mut self, horizontal: bool) {
-        let mut indices: Vec<usize> = self.group_selection.iter().copied().collect();
-        if indices.len() < 3 {
-            return;
+        if changed {
+            self.changed();
         }
-        let axis = usize::from(!horizontal);
-        indices.sort_by(|a, b| {
-            self.document.nodes[*a].transform.position[axis]
-                .total_cmp(&self.document.nodes[*b].transform.position[axis])
-        });
-        let (Some(&first), Some(&last)) = (indices.first(), indices.last()) else {
-            return;
-        };
-        let start = self.document.nodes[first].transform.position[axis];
-        let end = self.document.nodes[last].transform.position[axis];
-        let step = (end - start) / (indices.len() - 1) as f32;
-        for (slot, index) in indices.iter().enumerate() {
-            self.document.nodes[*index].transform.position[axis] = start + step * slot as f32;
-        }
-        self.changed();
     }
 
     fn subtree(&self, id: usize) -> BTreeSet<usize> {
         let mut set = BTreeSet::from([id]);
-        for (index, node) in self.document.nodes.iter().enumerate().skip(id + 1) {
+        self.include_descendants(&mut set);
+        set
+    }
+
+    /// Expands the selected roots in one parent-before-child pass.
+    fn include_descendants(&self, set: &mut BTreeSet<usize>) {
+        for (index, node) in self.document.nodes.iter().enumerate() {
             if node.parent.is_some_and(|parent| set.contains(&parent)) {
                 set.insert(index);
             }
         }
-        set
     }
 
     fn reorder(&mut self, removed: &BTreeSet<usize>) {
@@ -948,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_layout_and_alignment_arrange_design_children() {
+    fn auto_layout_and_alignment_arrange_design_children() -> Result<()> {
         let mut project = Project {
             path: PathBuf::new(),
             root: PathBuf::new(),
@@ -1013,11 +1008,15 @@ mod tests {
 
         project.group_selection.insert(frame + 1);
         project.group_selection.insert(frame + 2);
-        project.align_selection(true, false, true);
+        let states = project
+            .document
+            .preview(&project.root, &mut Assets::new(None), None)?;
+        project.align_selection(&states, true, alignment::Edge::Center);
         assert_eq!(
             project.document.nodes[frame + 1].transform.position[0],
             project.document.nodes[frame + 2].transform.position[0]
         );
+        Ok(())
     }
 
     #[test]
@@ -1087,6 +1086,33 @@ mod tests {
         assert!(
             matches!(&nodes[2].scripts[0].values["targets"], PropertyValue::Nodes(targets) if targets == &[4,3])
         );
+        Ok(())
+    }
+
+    /// Group deletion removes overlapping subtrees and rebases surviving references.
+    #[test]
+    fn delete_selection_rebases_surviving_references() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut project = Project::open(directory.path())?;
+        let frame = project.add("Frame", Some(0));
+        let child = project.add("Child", Some(frame));
+        let sibling = project.add("Sibling", Some(0));
+        let survivor = project.add("Survivor", Some(0));
+        project.attach(0, &directory.path().join("Targets.ts"), "Targets")?;
+        project.document.nodes[0].scripts[0].values.insert(
+            "nodes".into(),
+            PropertyValue::Nodes(vec![child, sibling, survivor]),
+        );
+        project.group_selection = BTreeSet::from([frame, child, sibling]);
+        let revision = project.revision;
+        project.remove_selection()?;
+        assert_eq!(project.revision, revision + 1);
+        assert_eq!(project.document.nodes.len(), 2);
+        assert_eq!(project.document.nodes[1].name, "Survivor");
+        assert!(matches!(
+            &project.document.nodes[0].scripts[0].values["nodes"],
+            PropertyValue::Nodes(indices) if indices == &[1]
+        ));
         Ok(())
     }
 
