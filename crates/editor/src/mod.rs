@@ -720,6 +720,29 @@ impl Editor {
         project::save_session(&self.project.root, &session)
     }
 
+    /// Applies an unmodified deletion shortcut in the active scene authoring surface.
+    fn delete_nodes(&mut self, response: &egui::Response, backspace: bool) -> bool {
+        let ctx = &response.ctx;
+        if self.preview.game_view
+            || self.rename.is_some()
+            || (self.project.selected.is_none() && self.project.group_selection.is_empty())
+            || !(response.has_focus() || response.hovered() && !ctx.egui_wants_keyboard_input())
+        {
+            return false;
+        }
+        let pressed = ctx.input_mut(|input| {
+            input.modifiers.is_none()
+                && (input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    || backspace && input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
+        });
+        if pressed {
+            let result = self.project.remove_selection();
+            response.surrender_focus();
+            self.report(result);
+        }
+        pressed
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let files = self.asset_focus
             && self.rename.is_none()
