@@ -184,11 +184,24 @@ impl SpriteBatch {
                 a * (f32::from(appearance.opacity) / 255.0),
             ];
             for corners in sprite.quads(appearance, node.draw_tick) {
-                self.vertices.extend([0, 1, 2, 2, 1, 3].map(|index| Vertex {
-                    position: camera.project(node.world.point(corners[index]), viewport),
-                    uv: uv[index],
+                let world = corners.map(|point| node.world.point(point));
+                let vertex = |position, uv| Vertex {
+                    position: camera.project(position, viewport),
+                    uv,
                     tint,
-                }));
+                };
+                if let Some(clip) = &node.clip {
+                    let polygon = clip.sprite(world);
+                    for edge in polygon.get(1..).unwrap_or_default().windows(2) {
+                        self.vertices.extend(
+                            [polygon[0], edge[0], edge[1]]
+                                .map(|point| vertex(point.position, point.uv)),
+                        );
+                    }
+                } else {
+                    self.vertices
+                        .extend([0, 1, 2, 2, 1, 3].map(|index| vertex(world[index], uv[index])));
+                }
             }
             let end = u32::try_from(self.vertices.len())?;
             if let Some((last, range)) = self.batches.last_mut()
