@@ -9,7 +9,7 @@ pub mod transport;
 use bincode::{Decode, Encode};
 
 /// Current script protocol version.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 /// Fixed byte count of an encoded envelope.
 pub const ENVELOPE_BYTES: usize = 60;
 /// Size of the protocol, sequence and kind prefix.
@@ -186,6 +186,8 @@ pub enum Kind {
     OverlapHit,
     /// Renders through this camera node. Detail holds the node reference.
     SetCamera3D,
+    /// Queues a JSON patch to the design properties of an authored node.
+    SetDesign,
 }
 
 /// Wire message encoded with bincode 2 fixed-width, little-endian configuration.
@@ -308,6 +310,7 @@ mod tests {
         assert_eq!(Kind::OverlapQuery as u32, 79);
         assert_eq!(Kind::OverlapHit as u32, 80);
         assert_eq!(Kind::SetCamera3D as u32, 81);
-        assert_eq!(VERSION, 20);
+        assert_eq!(Kind::SetDesign as u32, 82);
+        assert_eq!(VERSION, 21);
     }
 }
