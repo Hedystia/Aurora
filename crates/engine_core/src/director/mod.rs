@@ -1,5 +1,6 @@
 //! Scene selection and pause state for authored game scenes.
 
+mod design;
 mod script_scene;
 
 use std::path::PathBuf;
@@ -125,11 +126,7 @@ impl Director {
             }
             _ => anyhow::bail!("Target node does not have a Text visual"),
         }
-        visual.validate()?;
-        let directory = parent_dir(self.scene_path()).to_path_buf();
-        let sprite = visual.resolve(&directory, &mut self.assets)?;
-        self.loaded.scene.set_visual(node, Some(visual))?;
-        self.loaded.scene.set_sprite(node, sprite)
+        self.replace_visual(node, visual)
     }
 
     /// Returns the first authored node for the single-instance script bridge.

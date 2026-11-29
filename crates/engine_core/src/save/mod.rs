@@ -188,9 +188,37 @@ pub struct NodeFile {
 }
 
 impl NodeFile {
-    fn resolve_visual(&self, directory: &Path, assets: &mut Assets) -> Result<Option<Sprite>> {
+    /// Returns asset paths that must follow a node when its document moves.
+    pub fn visual_assets_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        self.sprite
+            .iter_mut()
+            .map(|sprite| &mut sprite.png)
+            .chain(self.visual.iter_mut().flat_map(visual::Visual::assets_mut))
+            .chain(self.spatial.iter_mut().flat_map(|spatial| {
+                spatial
+                    .texture
+                    .iter_mut()
+                    .chain(spatial.noise.iter_mut().flat_map(noise::Noise::assets_mut))
+            }))
+    }
+
+    /// Resolves a sprite while respecting a containing layout's text width.
+    fn resolve_visual(
+        &self,
+        directory: &Path,
+        assets: &mut Assets,
+        parent: Option<&Self>,
+    ) -> Result<Option<Sprite>> {
         match &self.visual {
-            Some(visual) => Ok(Some(visual.resolve(directory, assets)?)),
+            Some(visual) => {
+                let wrap = parent
+                    .and_then(|node| node.visual.as_ref())
+                    .and_then(|visual| match visual {
+                        visual::Visual::Design(design) => design.child_wrap_width(),
+                        _ => None,
+                    });
+                Ok(Some(visual.resolve_with_wrap(directory, assets, wrap)?))
+            }
             None => self
                 .sprite
                 .as_ref()
@@ -481,7 +509,11 @@ impl SceneFile {
         for node in &self.nodes {
             let parent = node.parent.map(|index| ids[index]);
             let (id, _) = scene.spawn(&node.name, parent, node.transform)?;
-            if let Some(sprite) = node.resolve_visual(directory, assets)? {
+            if let Some(sprite) = node.resolve_visual(
+                directory,
+                assets,
+                node.parent.map(|index| &self.nodes[index]),
+            )? {
                 scene.set_sprite(id, sprite)?;
             }
             scene.set_visual(id, node.visual.clone())?;
@@ -557,6 +589,9 @@ impl SceneFile {
                 axis: joint.axis,
             })
             .collect();
+        for &id in &ids {
+            scene.layout_children(id)?;
+        }
         let mut loaded = Loaded {
             spatial_physics: Default::default(),
             joints,
@@ -662,7 +697,11 @@ impl PrefabFile {
                 spatial,
                 appearance: node.appearance,
                 visual: node.visual.clone(),
-                sprite: node.resolve_visual(directory, assets)?,
+                sprite: node.resolve_visual(
+                    directory,
+                    assets,
+                    node.parent.map(|index| &self.nodes[index]),
+                )?,
             });
         }
         Prefab::new(nodes, self.animations.clone(), self.joints.clone())

@@ -2,6 +2,7 @@
 
 mod collider;
 
+mod snapping;
 mod spatial;
 
 use std::collections::HashMap;
@@ -12,11 +13,16 @@ use egui::{
 use engine_core::{
     assets::{AssetId, Assets},
     save::CameraSelection,
-    scene::{Affine2D, NodeState, Transform2D, spatial::Role},
+    scene::{Affine2D, NodeState, SpriteAppearance, Transform2D, spatial::Role},
 };
 use glam::Vec3;
 
-use crate::{Editor, node_tree::Drag, strings, theme};
+use crate::{
+    Editor,
+    node_tree::Drag,
+    project::alignment::{Edge, local_translation, visual_bounds},
+    strings, theme,
+};
 
 pub(super) struct Viewport {
     assets: Assets,
@@ -49,6 +55,13 @@ struct TwoDDrag {
     scale_corner: Option<usize>,
     scale_handle: Option<[f32; 2]>,
     text_sizes: Option<Vec<u32>>,
+    frame: Option<std::sync::Arc<FrameDrag>>,
+}
+
+struct FrameDrag {
+    size: [f32; 2],
+    appearance: SpriteAppearance,
+    children: Vec<(usize, Transform2D)>,
 }
 
 impl Default for Viewport {
@@ -193,46 +206,6 @@ fn camera_view(editor: &Editor, rect: Rect) -> Option<(spatial::View, usize)> {
     first
 }
 
-/// Screen-space bounds of the nearest clipping ancestor, like Figma's frame.
-fn design_clip(
-    state: &NodeState,
-    nodes: &[NodeState],
-    document: &engine_core::save::SceneFile,
-    project: impl Fn([f32; 2]) -> Pos2,
-) -> Option<Rect> {
-    let mut parent = state.parent;
-    while let Some(id) = parent {
-        let index = id.value() as usize;
-        let ancestor = nodes.iter().find(|node| node.id == id)?;
-        let clips = document
-            .nodes
-            .get(index)
-            .and_then(|node| match &node.visual {
-                Some(engine_core::save::visual::Visual::Design(design)) => {
-                    design.clips_content.then_some(())
-                }
-                _ => None,
-            })
-            .is_some();
-        if clips {
-            let size = ancestor
-                .sprite
-                .map(|sprite| sprite.size)
-                .unwrap_or_else(|| crate::project::Project::node_size(&document.nodes[index]));
-            // Sprites are centred on their node origin; using [0, size] here
-            // shifted the clip by half a frame and hid GUI elements away from
-            // the centre.
-            let appearance = ancestor.appearance.unwrap_or_default();
-            let corners = appearance
-                .corners(size)
-                .map(|point| project(ancestor.world.point(point)));
-            return Some(bounds(corners));
-        }
-        parent = ancestor.parent;
-    }
-    None
-}
-
 /// Moves the camera node itself while looking through it, like Blender's
 /// camera view: right-drag turns it, middle-drag and the wheel slide it, and
 /// WASD/Q/E fly it.
@@ -316,9 +289,34 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                 Ok(nodes) => {
                     let live: std::collections::HashSet<_> = nodes
                         .iter()
-                        .filter_map(|node| node.sprite.map(|sprite| sprite.texture))
+                        .flat_map(|node| {
+                            [
+                                node.sprite.map(|sprite| sprite.texture),
+                                node.spatial
+                                    .as_ref()
+                                    .and_then(|spatial| spatial.material_texture()),
+                            ]
+                            .into_iter()
+                            .flatten()
+                        })
                         .collect();
                     viewport.textures.retain(|id, _| live.contains(id));
+                    for id in live {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            viewport.textures.entry(id)
+                            && let Some(image) = viewport.assets.texture(id)
+                        {
+                            let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                                [image.width() as usize, image.height() as usize],
+                                image.as_raw(),
+                            );
+                            entry.insert(ui.ctx().load_texture(
+                                id.to_string(),
+                                pixels,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
                     viewport.nodes = nodes;
                     viewport.error = None;
                 }
@@ -372,34 +370,46 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                 }
                 if let Some(selected) = editor.project.selected {
                     if ui.button(strings::CENTER).clicked() {
-                        editor.project.center_selection(false);
+                        editor
+                            .project
+                            .center_selection(&editor.viewport.nodes, false);
                     }
                     if editor.project.document.nodes[selected].parent.is_some()
                         && ui.button(strings::CENTER_IN_PARENT).clicked()
                     {
-                        editor.project.center_selection(true);
+                        editor
+                            .project
+                            .center_selection(&editor.viewport.nodes, true);
                     }
                 }
                 if editor.project.group_selection.len() >= 2 {
                     ui.separator();
-                    for (label, horizontal, end, center) in [
-                        ("Align left", true, false, false),
-                        ("Align centre", true, false, true),
-                        ("Align right", true, true, false),
-                        ("Align top", false, false, false),
-                        ("Align middle", false, false, true),
-                        ("Align bottom", false, true, false),
+                    for (label, horizontal, edge) in [
+                        ("Align left", true, Edge::Start),
+                        ("Align centre", true, Edge::Center),
+                        ("Align right", true, Edge::End),
+                        ("Align top", false, Edge::Start),
+                        ("Align middle", false, Edge::Center),
+                        ("Align bottom", false, Edge::End),
                     ] {
                         if ui.button(label).clicked() {
-                            editor.project.align_selection(horizontal, end, center);
+                            editor.project.align_selection(
+                                &editor.viewport.nodes,
+                                horizontal,
+                                edge,
+                            );
                         }
                     }
                     if editor.project.group_selection.len() >= 3 {
                         if ui.button("Distribute H").clicked() {
-                            editor.project.distribute_selection(true);
+                            editor
+                                .project
+                                .distribute_selection(&editor.viewport.nodes, true);
                         }
                         if ui.button("Distribute V").clicked() {
-                            editor.project.distribute_selection(false);
+                            editor
+                                .project
+                                .distribute_selection(&editor.viewport.nodes, false);
                         }
                     }
                 }
@@ -415,6 +425,12 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::VIEWPORT);
+    if !editor.viewport.spatial.flying() && editor.delete_nodes(&response, three_d) {
+        editor.viewport.two_d_drag = None;
+        editor.viewport.editing_text = None;
+        ui.ctx().request_repaint();
+        return;
+    }
     let drop_hint = response.dnd_hover_payload::<Drag>().map(|payload| {
         (
             editor.drop_allowed(payload.as_ref(), None),
@@ -561,7 +577,6 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
             &mut viewport.spatial,
             &mut editor.project,
             &viewport.nodes,
-            response.hovered(),
         );
     } else {
         if response.dragged_by(egui::PointerButton::Secondary)
@@ -583,18 +598,13 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         .unwrap_or_default()
         .resolution;
     let design_size = vec2(w as f32, h as f32);
-    // Use the authored fit policy in both views so the GUI overlay fills the
-    // same area as Play. Contain and Cover scale uniformly; Stretch uses X.
-    let [sx, _] = editor
-        .project
-        .document
-        .display
-        .unwrap_or_default()
-        .camera()
-        .scale([rect.width().max(1.0) as u32, rect.height().max(1.0) as u32]);
+    let camera = editor.project.document.display.unwrap_or_default().camera();
     let zoom = if three_d { 1.0 } else { viewport.zoom };
-    let scale = (zoom * sx).max(theme::MIN_SCALE);
-    let design = Rect::from_center_size(center, design_size * scale);
+    let [sx, sy] = camera
+        .scale_for_size([rect.width(), rect.height()])
+        .map(|axis| (axis * zoom).max(theme::MIN_SCALE));
+    let design_scale = vec2(sx, sy);
+    let design = Rect::from_center_size(center, design_size * design_scale);
     let spatial_view = preview_view.map(|(view, _)| view).unwrap_or_else(|| {
         spatial::View::new(viewport.spatial.camera, if three_d { rect } else { design })
     });
@@ -607,7 +617,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
             (theme::OUTLINE, theme::FRAME),
             egui::StrokeKind::Inside,
         );
-        draw_rulers(&painter, rect, center, scale);
+        draw_rulers(&painter, rect, center, design_scale);
         painter.arrow(
             center,
             vec2(theme::GIZMO, 0.0),
@@ -629,25 +639,54 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
             if valid { theme::ACCEPT } else { theme::REJECT },
         );
     }
-    // Shaded 3D geometry is the background; 2D nodes are the scene's GUI and
-    // paint over it, matching how the player composites sprites over the mesh.
-    let outcome = spatial::draw(
-        ui,
-        &painter,
-        spatial_view,
-        &response,
-        &viewport.nodes,
-        &mut viewport.spatial,
-        &mut editor.project,
-    );
-    let keep_selection = outcome.keep_selection;
-    let mut picked = if keep_selection { None } else { outcome.picked };
-    let project = |p: [f32; 2]| center + vec2(p[0], -p[1]) * scale;
+    let project = |[x, y]: [f32; 2]| center + vec2(x, -y) * design_scale;
+    let unproject = |point: Pos2| {
+        let delta = (point - center) / design_scale;
+        [delta.x, -delta.y]
+    };
+    let sprite_painter = painter.with_clip_rect(if three_d {
+        design.intersect(rect)
+    } else {
+        rect
+    });
     let mut selected_2d_quad = None;
     let mut selected_text_rect = None;
     let mut scale_handles = Vec::new();
     let mut ordered: Vec<_> = viewport.nodes.iter().collect();
     ordered.sort_by_key(|node| node.appearance.map_or(0, |appearance| appearance.layer));
+    let primary_started = response.drag_started_by(egui::PointerButton::Primary);
+    let pick_position = if primary_started {
+        ui.input(|input| input.pointer.press_origin())
+    } else if response.clicked() {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+    let overlay = pick_position
+        .filter(|pointer| sprite_painter.clip_rect().contains(*pointer))
+        .and_then(|pointer| {
+            pick_overlay(
+                &ordered,
+                pointer,
+                unproject(pointer),
+                project,
+                editor.project.document.nodes.len(),
+            )
+        });
+    let outcome = spatial::draw(
+        ui,
+        &painter,
+        spatial_view,
+        overlay.is_none().then_some(&response),
+        spatial::DrawScene {
+            nodes: &viewport.nodes,
+            textures: &viewport.textures,
+        },
+        &mut viewport.spatial,
+        &mut editor.project,
+    );
+    let keep_selection = outcome.keep_selection || ui.input(|input| input.modifiers.alt);
+    let picked = overlay.or(outcome.picked);
     for state in ordered {
         let index = state.id.value() as usize;
         if !state.visible {
@@ -656,24 +695,8 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         let appearance = state.appearance.unwrap_or_default();
         let world = |point: [f32; 2]| project(state.world.point(point));
         let origin = world([0.0; 2]);
-        let clip = design_clip(state, &viewport.nodes, &editor.project.document, project);
-        let clipped = clip.map(|rect| painter.with_clip_rect(rect));
-        let sprite_painter = clipped.as_ref().unwrap_or(&painter);
+
         if let Some(sprite) = state.sprite {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                viewport.textures.entry(sprite.texture)
-                && let Some(image) = viewport.assets.texture(sprite.texture)
-            {
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width() as usize, image.height() as usize],
-                    image.as_raw(),
-                );
-                entry.insert(ui.ctx().load_texture(
-                    format!("sprite-{}", sprite.texture),
-                    pixels,
-                    TextureOptions::LINEAR,
-                ));
-            }
             let local_quads: Vec<_> = sprite.quads(appearance, state.draw_tick).collect();
             for local_corners in &local_quads {
                 let corners = (*local_corners).map(world);
@@ -682,28 +705,28 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                     let [r, g, b, a] = appearance.color;
                     let alpha = (u16::from(a) * u16::from(appearance.opacity) / 255) as u8;
                     let tint = Color32::from_rgba_unmultiplied(r, g, b, alpha);
-                    for (position, uv) in corners.into_iter().zip([
-                        pos2(0.0, 0.0),
-                        pos2(0.0, 1.0),
-                        pos2(1.0, 0.0),
-                        pos2(1.0, 1.0),
-                    ]) {
-                        mesh.vertices.push(egui::epaint::Vertex {
-                            pos: position,
-                            uv,
-                            color: tint,
-                        });
+                    let vertex = |pos, [u, v]: [f32; 2]| egui::epaint::Vertex {
+                        pos,
+                        uv: pos2(u, v),
+                        color: tint,
+                    };
+                    if let Some(clip) = &state.clip {
+                        let polygon = clip.sprite((*local_corners).map(|p| state.world.point(p)));
+                        mesh.vertices.extend(
+                            polygon
+                                .iter()
+                                .map(|point| vertex(project(point.position), point.uv)),
+                        );
+                        for index in 1..(polygon.len() as u32).saturating_sub(1) {
+                            mesh.indices.extend([0, index, index + 1]);
+                        }
+                    } else {
+                        let uv = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]];
+                        mesh.vertices
+                            .extend(corners.into_iter().zip(uv).map(|(p, uv)| vertex(p, uv)));
+                        mesh.indices.extend([0, 1, 2, 2, 1, 3]);
                     }
-                    mesh.indices.extend([0, 1, 2, 2, 1, 3]);
                     sprite_painter.add(egui::Shape::mesh(mesh));
-                }
-                if index < editor.project.document.nodes.len()
-                    && response.interact_pointer_pos().is_some_and(|pointer| {
-                        clip.is_none_or(|rect| rect.contains(pointer))
-                            && contains_sprite(corners, pointer)
-                    })
-                {
-                    picked = Some(index);
                 }
                 if editor.project.selected == Some(index) {
                     for [a, b] in [[0, 1], [1, 3], [3, 2], [2, 0]] {
@@ -746,14 +769,6 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         if editor.project.selected == Some(index) && state.spatial.is_none() {
             cross(&painter, origin);
         }
-        if picked.is_none()
-            && state.spatial.is_none()
-            && response
-                .interact_pointer_pos()
-                .is_some_and(|position| position.distance(origin) <= 8.0)
-        {
-            picked = Some(index);
-        }
     }
     if three_d && preview_view.is_none() {
         spatial::hud(
@@ -778,10 +793,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
     {
         collider::outline(
             &painter,
-            &viewport.nodes,
-            node,
-            project(node.world.point([0.0; 2])),
-            scale,
+            |point| project(node.world.point(point)),
             &body.collider,
         );
     }
@@ -806,9 +818,9 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
     let scale_started = scale_handles
         .iter()
         .find(|(_, _, handle)| handle.drag_started_by(egui::PointerButton::Primary));
-    let primary_started = response.drag_started_by(egui::PointerButton::Primary);
     if (response.clicked() || primary_started) && !keep_selection {
         editor.project.selected = picked;
+        editor.project.group_selection.clear();
     }
     if let Some((index, corner, handle)) = scale_started {
         let local_corners = selected_2d_quad
@@ -820,7 +832,8 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                 .iter()
                 .find(|state| state.id.value() as usize == *index && state.spatial.is_none()),
             local_corners,
-            handle.interact_pointer_pos(),
+            ui.input(|input| input.pointer.press_origin())
+                .or_else(|| handle.interact_pointer_pos()),
         ) {
             let point = local_corners[*corner];
             let signs = [
@@ -830,15 +843,12 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                     point[0].signum()
                 },
                 if point[1] == 0.0 {
-                    if *corner % 2 == 0 { 1.0 } else { -1.0 }
+                    if corner.is_multiple_of(2) { 1.0 } else { -1.0 }
                 } else {
                     point[1].signum()
                 },
             ];
-            if let Some(pointer_local) = state.world.inverse_point([
-                (pointer.x - center.x) / scale,
-                (center.y - pointer.y) / scale,
-            ]) {
+            if let Some(pointer_local) = state.world.inverse_point(unproject(pointer)) {
                 let size = state.sprite.map_or([1.0; 2], |sprite| sprite.size);
                 viewport.two_d_drag = Some(TwoDDrag {
                     index: *index,
@@ -849,23 +859,41 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                     scale_corner: Some(*corner),
                     scale_handle: Some(signs),
                     text_sizes: text_sizes(&editor.project.document.nodes[*index].visual),
+                    frame: match &editor.project.document.nodes[*index].visual {
+                        Some(engine_core::save::visual::Visual::Design(element))
+                            if element.kind
+                                == engine_core::save::visual::design::DesignKind::Frame =>
+                        {
+                            Some(std::sync::Arc::new(FrameDrag {
+                                size: element.size,
+                                appearance: state.appearance.unwrap_or_default(),
+                                children: editor
+                                    .project
+                                    .document
+                                    .nodes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, node)| node.parent == Some(*index))
+                                    .map(|(index, node)| (index, node.transform))
+                                    .collect(),
+                            }))
+                        }
+                        _ => None,
+                    },
                 });
                 editor.project.selected = Some(*index);
             }
         }
-    } else if primary_started {
+    } else if primary_started && !keep_selection {
         viewport.two_d_drag = None;
-        if let Some(pointer) = response.interact_pointer_pos() {
+        if let Some(pointer) = pick_position {
             let target = editor.project.selected;
             if let Some(index) = target
                 && let Some(state) = viewport
                     .nodes
                     .iter()
                     .find(|state| state.id.value() as usize == index && state.spatial.is_none())
-                && let Some(pointer_local) = state.world.inverse_point([
-                    (pointer.x - center.x) / scale,
-                    (center.y - pointer.y) / scale,
-                ])
+                && let Some(pointer_local) = state.world.inverse_point(unproject(pointer))
             {
                 let size = state.sprite.map_or([1.0; 2], |sprite| sprite.size);
                 viewport.two_d_drag = Some(TwoDDrag {
@@ -877,6 +905,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                     scale_corner: None,
                     scale_handle: None,
                     text_sizes: None,
+                    frame: None,
                 });
                 editor.project.selected = Some(index);
             }
@@ -898,78 +927,149 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
             .is_some_and(|drag| drag.scale_corner.is_none())
             && response.dragged_by(egui::PointerButton::Primary));
     if drag_active && let Some(drag) = viewport.two_d_drag.clone() {
-        let delta = ui.input(|input| input.pointer.delta());
-        let world_delta = [delta.x / scale, -delta.y / scale];
-        let parent = viewport
-            .nodes
-            .iter()
-            .find(|state| state.id.value() as usize == drag.index)
-            .and_then(|state| state.parent)
-            .and_then(|parent| {
-                viewport
-                    .nodes
-                    .iter()
-                    .find(|state| state.id == parent)
-                    .map(|state| state.world)
-            });
-        let local_delta = parent
-            .and_then(|parent| {
-                let origin = parent.inverse_point([0.0; 2])?;
-                let moved = parent.inverse_point(world_delta)?;
-                Some([moved[0] - origin[0], moved[1] - origin[1]])
-            })
-            .unwrap_or(world_delta);
         let mut transform_changed = false;
+        let mut frame_resize = None;
         {
             let node = &mut editor.project.document.nodes[drag.index];
             if let Some(signs) = drag.scale_handle {
                 if let Some(pointer) = active_handle.and_then(egui::Response::interact_pointer_pos)
-                    && let Some(pointer_local) = drag.start_world.inverse_point([
-                        (pointer.x - center.x) / scale,
-                        (center.y - pointer.y) / scale,
-                    ])
+                    && let Some(pointer_local) = drag.start_world.inverse_point(unproject(pointer))
                 {
                     let local_delta = [
                         pointer_local[0] - drag.start_pointer_local[0],
                         pointer_local[1] - drag.start_pointer_local[1],
                     ];
-                    let mut next = scaled_axes(
-                        drag.start_transform.scale,
-                        signs,
-                        local_delta,
-                        drag.size,
-                        ui.input(|input| input.modifiers.ctrl),
-                    );
-                    let resized_text = drag.text_sizes.as_ref().map(|sizes| {
-                        let font_scale = text_font_scale(drag.start_transform.scale, next, sizes);
-                        next = next.map(|scale| scale / font_scale);
-                        scaled_text_sizes(sizes, font_scale)
-                    });
-                    let mut text_changed = false;
-                    if let (
-                        Some(sizes),
-                        Some(engine_core::save::visual::Visual::Text { spans, .. }),
-                    ) = (resized_text, node.visual.as_mut())
+                    let uniform = ui.input(|input| input.modifiers.ctrl);
+                    if let Some(frame) = &drag.frame
+                        && let Some(corner) = drag.scale_corner
                     {
-                        for (span, size) in spans.iter_mut().zip(sizes) {
-                            text_changed |= span.size != size;
-                            span.size = size;
+                        frame_resize = resized_frame(
+                            frame.size,
+                            frame.appearance,
+                            corner,
+                            local_delta,
+                            uniform,
+                        );
+                    } else {
+                        let mut next = scaled_axes(
+                            drag.start_transform.scale,
+                            signs,
+                            local_delta,
+                            drag.size,
+                            uniform,
+                        );
+                        let resized_text = drag.text_sizes.as_ref().map(|sizes| {
+                            let font_scale =
+                                text_font_scale(drag.start_transform.scale, next, sizes);
+                            next = next.map(|scale| scale / font_scale);
+                            scaled_text_sizes(sizes, font_scale)
+                        });
+                        let mut text_changed = false;
+                        if let (
+                            Some(sizes),
+                            Some(engine_core::save::visual::Visual::Text { spans, .. }),
+                        ) = (resized_text, node.visual.as_mut())
+                        {
+                            for (span, size) in spans.iter_mut().zip(sizes) {
+                                text_changed |= span.size != size;
+                                span.size = size;
+                            }
                         }
+                        transform_changed = node.transform.scale != next || text_changed;
+                        node.transform.scale = next;
                     }
-                    transform_changed = node.transform.scale != next || text_changed;
-                    node.transform.scale = next;
                 }
-            } else if local_delta != [0.0; 2] {
-                node.transform.position[0] += local_delta[0];
-                node.transform.position[1] += local_delta[1];
-                transform_changed = true;
+            } else if let Some(pointer) = response.interact_pointer_pos()
+                && let Some(state) = viewport
+                    .nodes
+                    .iter()
+                    .find(|state| state.id.value() as usize == drag.index)
+            {
+                let start = project(drag.start_world.point(drag.start_pointer_local));
+                let delta = pointer - start;
+                let parent = state
+                    .parent
+                    .and_then(|id| viewport.nodes.iter().find(|node| node.id == id));
+                let targets = viewport.nodes.iter().filter_map(|node| {
+                    let peer = node.id != state.id && node.parent == state.parent;
+                    (node.visible && (peer || Some(node.id) == state.parent))
+                        .then(|| visual_bounds(node, node.world, project))
+                        .flatten()
+                });
+                let canvas = parent
+                    .is_none_or(|parent| parent.sprite.is_none())
+                    .then_some(design);
+                let offset = if ui.input(|input| input.modifiers.ctrl) {
+                    Vec2::ZERO
+                } else {
+                    let start_bounds = visual_bounds(state, drag.start_world, project)
+                        .unwrap_or_else(|| {
+                            Rect::from_center_size(
+                                project(drag.start_world.point([0.0; 2])),
+                                Vec2::ZERO,
+                            )
+                        });
+                    let (offset, guides) = snapping::snap(
+                        start_bounds.translate(delta),
+                        canvas.into_iter().chain(targets),
+                    );
+                    snapping::draw(&painter, rect, guides);
+                    offset
+                };
+                let world_delta = (delta + offset) / design_scale;
+                let world_delta = [world_delta.x, -world_delta.y];
+                let local_delta = local_translation(parent.map(|parent| parent.world), world_delta);
+                if let Some([dx, dy]) = local_delta {
+                    let [x, y] = drag.start_transform.position;
+                    let next = [x + dx, y + dy];
+                    transform_changed = node.transform.position != next;
+                    node.transform.position = next;
+                }
+            }
+        }
+        if let Some((size, shift)) = frame_resize
+            && let Some(frame) = &drag.frame
+        {
+            let parent = viewport
+                .nodes
+                .iter()
+                .find(|state| state.id.value() as usize == drag.index)
+                .and_then(|state| state.parent)
+                .and_then(|id| viewport.nodes.iter().find(|node| node.id == id))
+                .map(|parent| parent.world);
+            let origin = drag.start_world.point([0.0; 2]);
+            let moved = drag.start_world.point(shift);
+            if let Some([dx, dy]) =
+                local_translation(parent, [moved[0] - origin[0], moved[1] - origin[1]])
+            {
+                let [x, y] = drag.start_transform.position;
+                let next = [x + dx, y + dy];
+                let position = &mut editor.project.document.nodes[drag.index].transform.position;
+                transform_changed = *position != next;
+                *position = next;
+                if editor
+                    .project
+                    .design_size(drag.index)
+                    .is_some_and(|current| current != size)
+                {
+                    if let Some(engine_core::save::visual::Visual::Design(design)) =
+                        editor.project.document.nodes[drag.index].visual.as_mut()
+                    {
+                        design.size = frame.size;
+                    }
+                    for &(index, original) in &frame.children {
+                        editor.project.document.nodes[index].transform = original;
+                    }
+                    transform_changed |= !editor.project.resize_design(drag.index, size);
+                }
             }
         }
         if transform_changed {
             editor.project.changed();
         }
     }
-    if response.drag_stopped_by(egui::PointerButton::Primary)
+    if !ui.input(|input| input.pointer.primary_down())
+        || response.drag_stopped_by(egui::PointerButton::Primary)
         || active_handle.is_some_and(|handle| handle.drag_stopped_by(egui::PointerButton::Primary))
     {
         viewport.two_d_drag = None;
@@ -1004,7 +1104,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
             egui::TextEdit::multiline(&mut span.text)
                 .id_salt(("scene-text-edit", index))
                 .font(egui::FontId::proportional(
-                    (span.size as f32 * scale).clamp(10.0, 96.0),
+                    (span.size as f32 * design_scale.y).clamp(10.0, 96.0),
                 ))
                 .text_color(theme::FOREGROUND)
                 .frame(
@@ -1026,12 +1126,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         }
     }
     if let Some(payload) = response.dnd_release_payload::<Drag>() {
-        let drop = response.interact_pointer_pos().map(|position| {
-            [
-                (position.x - center.x) / scale,
-                (center.y - position.y) / scale,
-            ]
-        });
+        let drop = response.interact_pointer_pos().map(unproject);
         let previous_nodes = editor.project.document.nodes.len();
         editor.drop_into(payload.as_ref(), None);
         if editor.project.document.nodes.len() > previous_nodes
@@ -1077,6 +1172,42 @@ fn scale_handle(ui: &mut Ui, index: usize, corner: usize, position: Pos2) -> egu
         ui.make_persistent_id(("2d-scale-handle", index, corner)),
         Sense::drag(),
     )
+}
+
+/// Resizes a frame in design pixels while holding the opposite corner fixed.
+fn resized_frame(
+    size: [f32; 2],
+    appearance: SpriteAppearance,
+    corner: usize,
+    delta: [f32; 2],
+    uniform: bool,
+) -> Option<([f32; 2], [f32; 2])> {
+    let [skew_x, skew_y] = appearance.skew;
+    let determinant = 1.0 - skew_x * skew_y;
+    if determinant.abs() <= f32::EPSILON {
+        return None;
+    }
+    let signs = [
+        if corner < 2 { -1.0 } else { 1.0 },
+        if corner.is_multiple_of(2) { 1.0 } else { -1.0 },
+    ];
+    let [dx, dy] = delta;
+    let delta = [
+        (dx - skew_x * dy) / determinant,
+        (dy - skew_y * dx) / determinant,
+    ];
+    let mut next: [f32; 2] = std::array::from_fn(|axis| size[axis] + signs[axis] * delta[axis]);
+    if uniform {
+        let min = 1.0 / size[0].min(size[1]);
+        let max = 4096.0 / size[0].max(size[1]);
+        let factor = ((next[0] / size[0] + next[1] / size[1]) * 0.5).clamp(min, max);
+        next = size.map(|value| value * factor);
+    }
+    next = next.map(|value| value.clamp(1.0, 4096.0));
+    let opposite = 3 - corner;
+    let previous = appearance.corners(size)[opposite];
+    let resized = appearance.corners(next)[opposite];
+    Some((next, [previous[0] - resized[0], previous[1] - resized[1]]))
 }
 
 fn scaled_axes(
@@ -1134,6 +1265,37 @@ fn scaled_text_sizes(sizes: &[u32], factor: f32) -> Vec<u32> {
         .iter()
         .map(|size| ((*size as f32 * factor).round() as u32).clamp(1, 256))
         .collect()
+}
+
+/// Returns the frontmost selectable 2D visual at the press position.
+fn pick_overlay(
+    ordered: &[&NodeState],
+    pointer: Pos2,
+    design_point: [f32; 2],
+    project: impl Fn([f32; 2]) -> Pos2,
+    authored_count: usize,
+) -> Option<usize> {
+    let mut origin_hit = None;
+    for node in ordered.iter().rev() {
+        let index = node.id.value() as usize;
+        if !node.visible
+            || node.spatial.is_some()
+            || index >= authored_count
+            || node
+                .clip
+                .as_ref()
+                .is_some_and(|clip| !clip.contains(design_point))
+        {
+            continue;
+        }
+        if node.hits_sprite(design_point, node.draw_tick) {
+            return Some(index);
+        }
+        if origin_hit.is_none() && project(node.world.point([0.0; 2])).distance(pointer) <= 8.0 {
+            origin_hit = Some(index);
+        }
+    }
+    origin_hit
 }
 
 fn bounds(corners: [Pos2; 4]) -> Rect {
@@ -1203,54 +1365,37 @@ fn ruler_step(scale: f32) -> f32 {
         .unwrap_or(10.0 * magnitude)
 }
 
-fn draw_rulers(painter: &egui::Painter, rect: Rect, center: Pos2, scale: f32) {
-    let step = ruler_step(scale);
-    let spacing = step * scale;
-    let ticks = |min: f32, max: f32, origin: f32| {
-        ((min - origin) / spacing).ceil() as i32..=((max - origin) / spacing).floor() as i32
-    };
-    for tick in ticks(rect.left(), rect.right(), center.x) {
-        let x = center.x + tick as f32 * spacing;
-        painter.line_segment(
-            [pos2(x, rect.top()), pos2(x, rect.bottom())],
-            (theme::LINE, theme::GRID),
-        );
-        if x - rect.left() >= theme::RULER_CORNER {
-            painter.text(
-                pos2(x, rect.top()) + vec2(theme::PAD, 0.0),
-                egui::Align2::LEFT_TOP,
-                (tick as f32 * step) as i64,
-                theme::font(),
-                theme::TEXT,
-            );
+/// Draws a grid and reference ticks using each axis's display scale.
+fn draw_rulers(painter: &egui::Painter, rect: Rect, center: Pos2, scale: Vec2) {
+    for axis in 0..2 {
+        let step = ruler_step(scale[axis]);
+        let spacing = step * scale[axis];
+        let origin = center[axis];
+        let start = ((rect.min[axis] - origin) / spacing).ceil() as i32;
+        let end = ((rect.max[axis] - origin) / spacing).floor() as i32;
+        for tick in start..=end {
+            let coordinate = origin + tick as f32 * spacing;
+            let mut from = rect.min;
+            let mut to = rect.max;
+            from[axis] = coordinate;
+            to[axis] = coordinate;
+            painter.line_segment([from, to], (theme::LINE, theme::GRID));
+            let (guard, align, direction) = if axis == 0 {
+                (theme::RULER_CORNER, egui::Align2::LEFT_TOP, 1.0)
+            } else {
+                (theme::PAD * 2.0, egui::Align2::LEFT_CENTER, -1.0)
+            };
+            if coordinate - rect.min[axis] >= guard {
+                painter.text(
+                    from + vec2(theme::PAD, 0.0),
+                    align,
+                    (tick as f32 * step * direction) as i64,
+                    theme::font(),
+                    theme::TEXT,
+                );
+            }
         }
     }
-    for tick in ticks(rect.top(), rect.bottom(), center.y) {
-        let y = center.y + tick as f32 * spacing;
-        painter.line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            (theme::LINE, theme::GRID),
-        );
-        if y - rect.top() >= theme::PAD * 2.0 {
-            painter.text(
-                pos2(rect.left() + theme::PAD, y),
-                egui::Align2::LEFT_CENTER,
-                (-(tick as f32) * step) as i64,
-                theme::font(),
-                theme::TEXT,
-            );
-        }
-    }
-}
-
-fn contains_sprite(corners: [Pos2; 4], point: Pos2) -> bool {
-    let [a, b, c, d] = corners;
-    let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
-    if cross(b - a, c - a) == 0.0 {
-        return false;
-    }
-    let sides = [(a, b), (b, d), (d, c), (c, a)].map(|(from, to)| cross(to - from, point - from));
-    sides.iter().all(|&side| side >= 0.0) || sides.iter().all(|&side| side <= 0.0)
 }
 
 fn cross(painter: &egui::Painter, center: Pos2) {
@@ -1269,24 +1414,29 @@ fn cross(painter: &egui::Painter, center: Pos2) {
 mod tests {
     use super::*;
 
+    /// A skewed and asymmetric frame keeps the far corner fixed while growing.
+    #[test]
+    fn frame_resize_keeps_opposite_corner_fixed() -> anyhow::Result<()> {
+        let appearance = SpriteAppearance {
+            anchor: [0.25, 0.75],
+            skew: [0.5, 0.0],
+            ..Default::default()
+        };
+        let size = [100.0, 60.0];
+        let (next, shift) = resized_frame(size, appearance, 2, [24.0, 8.0], false)
+            .ok_or_else(|| anyhow::anyhow!("Expected an invertible frame"))?;
+        assert_eq!(next, [120.0, 68.0]);
+        let old = appearance.corners(size)[1];
+        let new = appearance.corners(next)[1];
+        assert_eq!([new[0] + shift[0], new[1] + shift[1]], old);
+        Ok(())
+    }
+
     #[test]
     fn ruler_keeps_labels_apart_at_every_zoom() {
         for scale in [0.0003, 0.01, 0.06, 0.1, 1.0, 4.0, 32.0] {
             assert!(ruler_step(scale) * scale >= theme::RULER_SPACING - f32::EPSILON);
         }
-    }
-
-    #[test]
-    fn picking_follows_the_drawn_sprite_corners() {
-        let diamond = [
-            pos2(0.0, -1.0),
-            pos2(-1.0, 0.0),
-            pos2(1.0, 0.0),
-            pos2(0.0, 1.0),
-        ];
-        assert!(contains_sprite(diamond, Pos2::ZERO));
-        assert!(!contains_sprite(diamond, pos2(0.9, 0.9)));
-        assert!(!contains_sprite([Pos2::ZERO; 4], Pos2::ZERO));
     }
 
     #[test]

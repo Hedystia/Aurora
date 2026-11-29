@@ -2,6 +2,18 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, ensure};
+use script_api::{Envelope, Kind};
+
+/// Maximum size of an edit sent in one callback with an otherwise empty queue.
+pub(crate) const VISUAL_EDIT_BYTES: usize = 1512;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VisualEdit {
+    Text,
+    Design,
+}
+
 pub(crate) struct Reply {
     pub(crate) command: Option<Command>,
     pub(crate) enabled: bool,
@@ -18,9 +30,9 @@ pub(crate) enum Command {
     MoveNode(usize, [f32; 2]),
     ScaleNode(usize, [f32; 2]),
     RotateNode(usize, f32),
-    SetTextStart(u32),
-    SetTextChunk(u32, [u8; 12], u8),
-    SetTextEnd(u32),
+    VisualEditStart(u32, VisualEdit),
+    VisualEditChunk(u32, VisualEdit, [u8; 12], u8),
+    VisualEditEnd(u32, VisualEdit),
     ShowLoading(bool),
     ConfigSetStart(u32),
     ConfigSetChunk(u32, [u8; 12], u8),
@@ -55,6 +67,51 @@ pub(crate) enum Command {
     SetCamera3D(usize),
 }
 
+/// Decodes the f64 integers that carry six little-endian bytes each.
+fn packed_chunk_value(value: f64) -> Result<u64> {
+    ensure!(
+        value.is_finite()
+            && (0.0..=((1_u64 << 48) - 1) as f64).contains(&value)
+            && value.fract() == 0.0,
+        "Invalid packed script chunk"
+    );
+    Ok(value as u64)
+}
+
+/// Reads a bounded script chunk and its meaningful byte count.
+fn decode_chunk_bytes(length: u32, x: f64, y: f64) -> Result<([u8; 12], u8)> {
+    ensure!((1..=12).contains(&length), "Invalid script chunk length");
+    let x = packed_chunk_value(x)?;
+    let y = packed_chunk_value(y)?;
+    let mut bytes = [0; 12];
+    for (index, byte) in bytes[..6].iter_mut().enumerate() {
+        *byte = (x >> (index * 8)) as u8;
+    }
+    for (index, byte) in bytes[6..].iter_mut().enumerate() {
+        *byte = (y >> (index * 8)) as u8;
+    }
+    Ok((bytes, length as u8))
+}
+
+/// Interprets the start, payload and end envelopes for text and design edits.
+fn decode_visual_edit(reply: &Envelope) -> Result<Command> {
+    let edit = match reply.kind {
+        Kind::SetText => VisualEdit::Text,
+        Kind::SetDesign => VisualEdit::Design,
+        _ => anyhow::bail!("Invalid visual edit kind"),
+    };
+    let target = reply.detail as u32;
+    match (reply.detail >> 32) as u32 {
+        0 => Ok(Command::VisualEditStart(target, edit)),
+        13 => Ok(Command::VisualEditEnd(target, edit)),
+        length @ 1..=12 => {
+            let (bytes, length) = decode_chunk_bytes(length, reply.x, reply.y)?;
+            Ok(Command::VisualEditChunk(target, edit, bytes, length))
+        }
+        _ => anyhow::bail!("Invalid script visual edit operation"),
+    }
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -73,7 +130,7 @@ pub(crate) mod decode {
     use anyhow::{Result, ensure};
     use script_api::{Envelope, Kind};
 
-    use super::Command as ScriptCommand;
+    use super::{Command as ScriptCommand, decode_chunk_bytes, decode_visual_edit};
 
     pub(crate) fn decode_command(reply: &Envelope) -> Result<Option<ScriptCommand>> {
         match reply.kind {
@@ -133,18 +190,7 @@ pub(crate) mod decode {
                     angle,
                 )))
             }
-            Kind::SetText => {
-                let target = reply.detail as u32;
-                let operation = (reply.detail >> 32) as u32;
-                match operation {
-                    0 => Ok(Some(ScriptCommand::SetTextStart(target))),
-                    13 => Ok(Some(ScriptCommand::SetTextEnd(target))),
-                    length @ 1..=12 => {
-                        Ok(Some(decode_text_chunk(target, length, reply.x, reply.y)?))
-                    }
-                    _ => anyhow::bail!("Invalid script text operation"),
-                }
-            }
+            Kind::SetText | Kind::SetDesign => Ok(Some(decode_visual_edit(reply)?)),
             Kind::SetLoading if reply.detail <= 1 => {
                 Ok(Some(ScriptCommand::ShowLoading(reply.detail == 1)))
             }
@@ -264,33 +310,6 @@ pub(crate) mod decode {
             ))),
             _ => anyhow::bail!("Unexpected script reply kind {:?}", reply.kind),
         }
-    }
-
-    fn packed_text_value(value: f64, maximum: u64) -> Result<u64> {
-        ensure!(
-            value.is_finite() && (0.0..=maximum as f64).contains(&value) && value.fract() == 0.0,
-            "Invalid packed script text"
-        );
-        Ok(value as u64)
-    }
-
-    fn decode_chunk_bytes(length: u32, x: f64, y: f64) -> Result<([u8; 12], u8)> {
-        ensure!((1..=12).contains(&length), "Invalid script chunk length");
-        let x = packed_text_value(x, (1_u64 << 48) - 1)?;
-        let y = packed_text_value(y, (1_u64 << 48) - 1)?;
-        let mut bytes = [0; 12];
-        for (index, byte) in bytes[..6].iter_mut().enumerate() {
-            *byte = (x >> (index * 8)) as u8;
-        }
-        for (index, byte) in bytes[6..].iter_mut().enumerate() {
-            *byte = (y >> (index * 8)) as u8;
-        }
-        Ok((bytes, length as u8))
-    }
-
-    fn decode_text_chunk(target: u32, length: u32, x: f64, y: f64) -> Result<ScriptCommand> {
-        let (bytes, length) = decode_chunk_bytes(length, x, y)?;
-        Ok(ScriptCommand::SetTextChunk(target, bytes, length))
     }
 
     fn index(value: f64) -> Result<u32> {

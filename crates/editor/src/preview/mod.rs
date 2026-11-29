@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
@@ -47,16 +47,55 @@ fn opening_scene(root: &Path, scope: PlayScope, start_scene: &str, open: &Path) 
     }
 }
 
-/// Rewrites project-relative asset paths to absolute paths for a staged scene.
-fn rebase_paths(document: &mut SceneFile, project: &Project) {
-    for node in &mut document.nodes {
-        if let Some(path) = node.visual.as_mut().and_then(|visual| visual.asset_mut()) {
-            *path = project.root.join(&*path);
+/// Copies node assets into a namespace next to a staged document.
+fn stage_node_assets(
+    nodes: &mut [NodeFile],
+    source: &Path,
+    destination: &Path,
+    namespace: &str,
+) -> Result<()> {
+    const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+    let folder = Path::new(".aurora-staged").join(namespace);
+    let mut staged = BTreeMap::<PathBuf, PathBuf>::new();
+    for path in nodes.iter_mut().flat_map(NodeFile::visual_assets_mut) {
+        let original = source.join(&*path);
+        if let Some(relative) = staged.get(&original) {
+            path.clone_from(relative);
+            continue;
         }
-        if let Some(sprite) = &mut node.sprite {
-            sprite.png = project.root.join(&sprite.png);
+        let metadata = fs::metadata(&original)
+            .with_context(|| format!("Staging asset {}", original.display()))?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_ASSET_BYTES,
+            "Invalid preview asset {}",
+            original.display()
+        );
+        let mut relative = folder.join(staged.len().to_string());
+        if let Some(extension) = original.extension() {
+            relative.set_extension(extension);
         }
+        fs::create_dir_all(destination.join(&folder))?;
+        let mut input = fs::File::open(&original)?.take(MAX_ASSET_BYTES + 1);
+        let mut output = fs::File::create(destination.join(&relative))?;
+        ensure!(
+            io::copy(&mut input, &mut output)? <= MAX_ASSET_BYTES,
+            "Oversized preview asset {}",
+            original.display()
+        );
+        *path = relative.clone();
+        staged.insert(original, relative);
     }
+    Ok(())
+}
+
+/// Stages node assets and rebases scene references for the player.
+fn rebase_paths(
+    document: &mut SceneFile,
+    project: &Project,
+    destination: &Path,
+    namespace: &str,
+) -> Result<()> {
+    stage_node_assets(&mut document.nodes, &project.root, destination, namespace)?;
     for instance in &mut document.instances {
         instance.prefab = project.root.join(&instance.prefab);
     }
@@ -69,6 +108,7 @@ fn rebase_paths(document: &mut SceneFile, project: &Project) {
             *path = project.root.join(&*path);
         }
     }
+    Ok(())
 }
 
 pub(super) struct Preview {
@@ -144,7 +184,7 @@ impl Preview {
         let directory = tempfile::tempdir()?;
         let location = directory.path();
         let mut document = project.document.clone();
-        rebase_paths(&mut document, &project);
+        rebase_paths(&mut document, &project, location, "open")?;
         let mut scenes = vec![location.join("preview.scene")];
         let mut scene_names = vec![scene_name(&project.path)];
         if scope == PlayScope::Game {
@@ -156,8 +196,9 @@ impl Preview {
                 let Ok(mut other) = SceneFile::load(&source) else {
                     continue;
                 };
-                rebase_paths(&mut other, &project);
-                let destination = location.join(format!("game-{}.scene", scenes.len()));
+                let namespace = format!("game-{}", scenes.len());
+                rebase_paths(&mut other, &project, location, &namespace)?;
+                let destination = location.join(format!("{namespace}.scene"));
                 if other.save(&destination).is_err() {
                     continue;
                 }
@@ -216,6 +257,7 @@ impl Preview {
             },
         )?;
         if !bindings.is_empty() {
+            crate::export::stage_preview_assets(&project.root, location)?;
             stage_project_scripts(&project.root, &location.join("project"))?;
             fs::write(location.join("entry.ts"), entry)?;
             fs::write(
@@ -562,20 +604,15 @@ fn freeze_script_prefabs(
     if prefabs.is_empty() {
         return Ok(prefabs);
     }
-    let staged = destination.join("prefabs");
-    fs::create_dir(&staged)?;
+    let staged = destination.join(".aurora-staged").join("prefabs");
+    fs::create_dir_all(&staged)?;
     for (asset, source) in prefabs.values_mut().enumerate() {
         let directory = source
             .parent()
             .context("Prefab has no containing directory")?;
         let mut prefab = PrefabFile::load(source)?;
+        stage_node_assets(&mut prefab.nodes, directory, &staged, &asset.to_string())?;
         for node in &mut prefab.nodes {
-            if let Some(path) = node.visual.as_mut().and_then(|visual| visual.asset_mut()) {
-                *path = directory.join(&*path);
-            }
-            if let Some(sprite) = &mut node.sprite {
-                sprite.png = directory.join(&sprite.png);
-            }
             for script in &mut node.scripts {
                 script.path = directory.join(&script.path);
                 for value in script.values.values_mut() {
@@ -1253,6 +1290,33 @@ pub(super) fn identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that a layered spatial texture survives the same staging flow as Play.
+    #[test]
+    fn play_stages_layered_spatial_textures() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let staging = tempfile::tempdir()?;
+        let red = image::Rgba([255, 0, 0, 255]);
+        image::RgbaImage::from_pixel(1, 1, red).save(project.path().join("red.png"))?;
+        let mut document: SceneFile = serde_json::from_str(
+            r#"{
+            "version":1,
+            "nodes":[{"name":"Cube","spatial":{"role":"cube","noise":{"size":[1,1],
+                "layers":[{"texture":"red.png"}]}}}]
+        }"#,
+        )?;
+        stage_node_assets(&mut document.nodes, project.path(), staging.path(), "open")?;
+        let mut assets = engine_core::assets::Assets::new(None);
+        let nodes = document.preview(staging.path(), &mut assets, None)?;
+        let texture = nodes[0]
+            .spatial
+            .as_ref()
+            .and_then(|spatial| spatial.noise_asset)
+            .and_then(|id| assets.texture(id))
+            .context("Missing spatial noise texture")?;
+        assert_eq!(*texture.get_pixel(0, 0), red);
+        Ok(())
+    }
 
     #[test]
     fn project_keys_are_stable_and_path_specific() {

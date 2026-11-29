@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   Component,
+  DesignRef,
   NodeRef,
   Ref,
   TextRef,
@@ -372,6 +373,48 @@ describe("runtime text edits", () => {
     for (let index = 0; index < 126; index++) next.scene.move(1, 0, 0);
     expect(() => new NodeRef(1, next.scene).setText("text")).toThrow();
     expect(next.scene.edits).toHaveLength(126);
+  });
+});
+
+describe("runtime design edits", () => {
+  test("queues Unicode design properties and appearance as a single edit stream", () => {
+    const owner = new Component();
+    bind([owner], [0], ["Owner"], ["Before", null]);
+    setScriptCallbackOwner(null);
+
+    const patch = {
+      text: "Aurora ✨",
+      layout: { enabled: true, gap: 4 },
+      appearance: { opacity: 180 },
+    };
+    owner.node.setDesign(patch);
+
+    const [start, ...rest] = owner.scene.edits;
+    expect(start.kind).toBe(35);
+    expect(start.target).toBe(0);
+    expect(rest.pop()?.kind).toBe(37);
+    const bytes: number[] = [];
+    for (const chunk of rest) {
+      expect(chunk.kind).toBe(36);
+      expect(chunk.target).toBe(0);
+      const length = Math.floor(chunk.y / 2 ** 48);
+      const packed = [chunk.x, chunk.y % 2 ** 48];
+      for (let byte = 0; byte < length; byte++) {
+        bytes.push(Math.floor(packed[Math.floor(byte / 6)] / 2 ** (8 * (byte % 6))) % 256);
+      }
+    }
+    expect(JSON.parse(new TextDecoder().decode(Uint8Array.from(bytes)))).toEqual(patch);
+    expect(new TextRef(0, owner.scene).content).toBe(patch.text);
+  });
+
+  test("rejects an oversized patch before queueing or changing cached text", () => {
+    const owner = new Component();
+    bind([owner], [0], ["Owner"], ["Before"]);
+    setScriptCallbackOwner(null);
+    const design = new DesignRef(0, owner.scene);
+    expect(() => design.setDesign({ text: "✨".repeat(600) })).toThrow();
+    expect(owner.scene.edits).toHaveLength(0);
+    expect(new TextRef(0, owner.scene).content).toBe("Before");
   });
 });
 

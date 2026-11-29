@@ -2,9 +2,10 @@
 
 use egui::{DragValue, Ui};
 use engine_core::{
+    assets::Assets,
     save::{
         NodeFile,
-        noise::Noise,
+        noise::{MAX_LAYERS, Noise, NoiseLayer},
         visual::{
             Visual,
             design::{Constraint, DesignKind, Fill, TextAlign},
@@ -99,22 +100,79 @@ pub(super) fn fill_ui(ui: &mut Ui, fill: &mut Fill, root: &std::path::Path) -> b
     }
 }
 
+/// Edits the base noise and its ordered color or texture overlays.
 pub(super) fn noise_ui(ui: &mut Ui, noise: &mut Noise, root: &std::path::Path) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        changed |= field(ui, &mut noise.frequency, "Scale ", 0.01..=100.0);
-        changed |= ui
-            .add(egui::DragValue::new(&mut noise.octaves).range(1..=8))
-            .changed();
-        changed |= ui
-            .add(egui::DragValue::new(&mut noise.seed).range(0..=u32::MAX))
-            .changed();
+        for (label, value) in ["Width ", "Height "].into_iter().zip(&mut noise.size) {
+            changed |= ui
+                .add(DragValue::new(value).prefix(label).range(1..=4096))
+                .changed();
+        }
     });
-    ui.horizontal_wrapped(|ui| {
-        changed |= field(ui, &mut noise.roughness, "Rough ", 0.01..=1.0);
-        changed |= color(ui, "Low", &mut noise.low);
-        changed |= color(ui, "High", &mut noise.high);
+    changed |= section(ui, "Base noise", |ui| {
+        fractal_ui(
+            ui,
+            &mut noise.frequency,
+            &mut noise.octaves,
+            &mut noise.seed,
+            &mut noise.roughness,
+        ) | color(ui, "Low", &mut noise.low)
+            | color(ui, "High", &mut noise.high)
     });
+    let mut swap = None;
+    let mut remove = None;
+    let layer_count = noise.layers.len();
+    for (index, layer) in noise.layers.iter_mut().enumerate() {
+        let body = ui
+            .push_id(index, |ui| {
+                let response = ui.collapsing(format!("Layer {}", index + 1), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(index > 0, egui::Button::new("Move up"))
+                            .clicked()
+                        {
+                            swap = Some((index, index - 1));
+                        }
+                        if ui
+                            .add_enabled(index + 1 < layer_count, egui::Button::new("Move down"))
+                            .clicked()
+                        {
+                            swap = Some((index, index + 1));
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                    layer_ui(ui, layer, root)
+                });
+                response.body_returned
+            })
+            .inner;
+        changed |= body.unwrap_or(false);
+    }
+    if let Some((from, to)) = swap {
+        noise.layers.swap(from, to);
+        changed = true;
+    }
+    if let Some(index) = remove {
+        noise.layers.remove(index);
+        changed = true;
+    }
+    if ui
+        .add_enabled(layer_count < MAX_LAYERS, egui::Button::new("Add layer"))
+        .clicked()
+    {
+        noise.layers.push(NoiseLayer {
+            seed: noise.seed.wrapping_add(noise.layers.len() as u32 + 1),
+            mask: true,
+            ..NoiseLayer::default()
+        });
+        changed = true;
+    }
+    if changed {
+        noise.baked = None;
+    }
     if let Some(path) = &noise.baked {
         ui.label(path.display().to_string());
         if ui.small_button(strings::CLEAR).clicked() {
@@ -122,13 +180,85 @@ pub(super) fn noise_ui(ui: &mut Ui, noise: &mut Noise, root: &std::path::Path) -
             changed = true;
         }
     }
-    if ui.button(strings::BAKE).clicked()
-        && let Ok(image) = noise.render()
-        && let Ok(path) = assets_browser::save_generated(root, "noise", &image)
-        && let Ok(relative) = path.strip_prefix(root)
+    let status_id = ui.id().with("noise-bake-status");
+    if ui.button(strings::BAKE).clicked() {
+        let result = noise
+            .render_with_assets(root, &mut Assets::new(None))
+            .and_then(|image| assets_browser::save_generated(root, "noise", &image));
+        let error = match result {
+            Ok(path) => {
+                noise.baked = Some(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+                changed = true;
+                None
+            }
+            Err(error) => Some(format!("Bake failed. {error:#}")),
+        };
+        ui.data_mut(|data| data.insert_temp(status_id, error));
+    }
+    if let Some(message) = ui
+        .data(|data| data.get_temp::<Option<String>>(status_id))
+        .flatten()
     {
-        noise.baked = Some(relative.to_path_buf());
+        ui.label(message);
+    }
+    changed
+}
+
+/// Edits parameters used by the base and overlay fractals.
+fn fractal_ui(
+    ui: &mut Ui,
+    frequency: &mut f32,
+    octaves: &mut u8,
+    seed: &mut u32,
+    roughness: &mut f32,
+) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        field(ui, frequency, "Scale ", 0.01..=100.0)
+            | ui.add(DragValue::new(octaves).prefix("Octaves ").range(1..=8))
+                .changed()
+            | ui.add(DragValue::new(seed).prefix("Seed ").range(0..=u32::MAX))
+                .changed()
+            | field(ui, roughness, "Roughness ", 0.01..=1.0)
+    })
+    .inner
+}
+
+/// Edits sources, masking and appearance of one composited overlay.
+fn layer_ui(ui: &mut Ui, layer: &mut NoiseLayer, root: &std::path::Path) -> bool {
+    let mut changed = false;
+    if let Some(path) = super::asset_drop(ui, strings::DROP_PNG, &["png"], root) {
+        layer.texture = Some(path);
         changed = true;
+    }
+    if let Some(path) = &layer.texture {
+        ui.label(path.display().to_string());
+        if ui.small_button("Use colors").clicked() {
+            layer.texture = None;
+            changed = true;
+        }
+    }
+    changed |= ui.checkbox(&mut layer.mask, "Noise mask").changed();
+    changed |= ui
+        .add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("Opacity"))
+        .changed();
+    if layer.texture.is_none() {
+        changed |= color(ui, "Low", &mut layer.low);
+        changed |= color(ui, "High", &mut layer.high);
+    }
+    if layer.texture.is_none() || layer.mask {
+        changed |= fractal_ui(
+            ui,
+            &mut layer.frequency,
+            &mut layer.octaves,
+            &mut layer.seed,
+            &mut layer.roughness,
+        );
+        changed |= ui
+            .horizontal_wrapped(|ui| {
+                field(ui, &mut layer.lacunarity, "Lacunarity ", 1.0..=4.0)
+                    | field(ui, &mut layer.distortion, "Distortion ", 0.0..=10.0)
+            })
+            .inner;
     }
     changed
 }
@@ -198,10 +328,10 @@ pub(super) fn show(
                     }
                 });
                 changed |= field(ui, &mut design.layout.align, "Align ", 0.0..=1.0);
-                changed |= ui
-                    .checkbox(&mut design.clips_content, "Clip content")
-                    .changed();
             }
+            changed |= ui
+                .checkbox(&mut design.clips_content, "Clip content")
+                .changed();
             changed
         });
     }
@@ -230,7 +360,15 @@ pub(super) fn show(
                     }
                 });
             changed |= color(ui, "Color", &mut design.text_color);
-            ui.checkbox(&mut design.text_auto_fit, "Auto fit");
+            changed |= ui
+                .checkbox(&mut design.text_auto_height, "Auto height")
+                .changed();
+            changed |= ui
+                .add_enabled(
+                    !design.text_auto_height,
+                    egui::Checkbox::new(&mut design.text_auto_fit, "Shrink text to fit"),
+                )
+                .changed();
             changed |= field(ui, &mut design.text_wrap, "Wrap ", 0.0..=4096.0);
             changed
         });

@@ -19,6 +19,7 @@ trap 'rm -rf -- "$stage"' EXIT
 
 mkdir -p crates/codegen/src/sdk
 for module in index events resources scheduler; do
-    sed -E 's/(from "\.\/[^"]+)\.ts"/\1.js"/g' \
+    sed -E -e 's|from "\./design/index\.ts"|from "./design.js"|g' -e 's/(from "\.\/[^"]+)\.ts"/\1.js"/g' \
         "$stage/$module.d.ts" > "crates/codegen/src/sdk/$module.d.ts"
 done
+cp "$stage/design/index.d.ts" crates/codegen/src/sdk/design.d.ts

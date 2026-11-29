@@ -13,7 +13,7 @@ use super::Cube;
 use crate::assets::{AssetId, Assets};
 use crate::scene::{
     NodeState,
-    spatial::{FaceUv, Role, View3D, matrices},
+    spatial::{CUBE_FACES, FaceUv, Role, View3D, matrices},
 };
 
 use crate::scene::spatial::Geometry;
@@ -46,7 +46,7 @@ impl<'a> MeshScene<'a> {
             let Some(spatial) = node.spatial.as_ref() else {
                 continue;
             };
-            let texture = spatial.texture_asset.or(spatial.noise_asset);
+            let texture = spatial.material_texture();
             if spatial.role == Role::Cube {
                 let instance = Instance::new(
                     worlds[&node.id] * Mat4::from_scale(Vec3::splat(0.5)),
@@ -449,12 +449,8 @@ fn cube_geometry(faces: Option<&FaceUv>) -> Geometry {
     let mut uvs = Vec::with_capacity(VERTICES as usize);
     let mut indices = Vec::with_capacity(VERTICES as usize);
     for (index, vertex) in unit_cube().into_iter().enumerate() {
-        let region = faces.map_or([0.0, 0.0, 1.0, 1.0], |faces| faces.regions[index / 6]);
         positions.push(vertex.position);
-        uvs.push([
-            region[0] + vertex.uv[0] * region[2],
-            region[1] + vertex.uv[1] * region[3],
-        ]);
+        uvs.push(FaceUv::map(faces, index / 6, vertex.uv));
         indices.push(index as u32);
     }
     Geometry {
@@ -465,17 +461,9 @@ fn cube_geometry(faces: Option<&FaceUv>) -> Geometry {
 }
 
 fn unit_cube() -> Vec<Vertex> {
-    let faces = [
-        (Vec3::X, Vec3::Y, Vec3::Z),
-        (-Vec3::X, Vec3::Y, -Vec3::Z),
-        (Vec3::Y, Vec3::Z, Vec3::X),
-        (-Vec3::Y, Vec3::Z, -Vec3::X),
-        (Vec3::Z, Vec3::X, Vec3::Y),
-        (-Vec3::Z, Vec3::X, -Vec3::Y),
-    ];
     let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
     let mut vertices = Vec::with_capacity(VERTICES as usize);
-    for (normal, u, v) in faces {
+    for (normal, u, v) in CUBE_FACES {
         let corners = [
             normal - u - v,
             normal + u - v,

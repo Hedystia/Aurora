@@ -170,6 +170,26 @@ impl Visual {
         }
     }
 
+    /// Returns every authored asset reference for preview staging and export.
+    pub(crate) fn assets_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        let (asset, noise) = match self {
+            Self::Noise(texture) => (None, Some(texture)),
+            Self::Design(element) => {
+                let noise = match &mut element.fill {
+                    design::Fill::Noise(noise) => Some(noise),
+                    _ => None,
+                };
+                (element.png.as_mut(), noise)
+            }
+            _ => (self.asset_mut(), None),
+        };
+        asset.into_iter().chain(
+            noise
+                .into_iter()
+                .flat_map(crate::save::noise::Noise::assets_mut),
+        )
+    }
+
     pub(crate) fn resolve(&self, dir: &Path, assets: &mut Assets) -> Result<Sprite> {
         self.validate()?;
         let image = match self {
@@ -199,17 +219,7 @@ impl Visual {
                 self.raster_sheet(assets.texture(id).context("Missing atlas texture")?)?
             }
             Self::Design(element) => element.resolve(dir, assets)?,
-            Self::Noise(texture) => {
-                if let Some(path) = &texture.baked {
-                    let id = assets.import_file(&dir.join(path))?;
-                    assets
-                        .texture(id)
-                        .context("Missing baked noise texture")?
-                        .clone()
-                } else {
-                    texture.render()?
-                }
-            }
+            Self::Noise(texture) => texture.resolve(dir, assets)?,
         };
         let size = [image.width() as f32, image.height() as f32];
         Ok(Sprite {
@@ -217,6 +227,25 @@ impl Visual {
             size,
             emitter: None,
         })
+    }
+
+    /// Resolves text against an optional parent width limit while retaining authored fields.
+    pub(crate) fn resolve_with_wrap(
+        &self,
+        dir: &Path,
+        assets: &mut Assets,
+        wrap: Option<f32>,
+    ) -> Result<Sprite> {
+        if let Self::Design(design) = self
+            && design.kind == design::DesignKind::Text
+            && let Some(width) = wrap
+            && width < design.wrap_width(None)
+        {
+            let mut resolved = design.clone();
+            resolved.text_wrap = width;
+            return Self::Design(resolved).resolve(dir, assets);
+        }
+        self.resolve(dir, assets)
     }
 
     fn raster_sheet(&self, src: &RgbaImage) -> Result<RgbaImage> {

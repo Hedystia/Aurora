@@ -14,13 +14,14 @@ pub(crate) mod camera;
 mod gizmo;
 mod render;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use egui::{
     Color32, CursorIcon, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
     Vec2, pos2, vec2,
 };
 use engine_core::{
+    assets::AssetId,
     ecs::EntityId,
     scene::{
         NodeState,
@@ -193,14 +194,8 @@ fn fly_keys(input: &egui::InputState, flying: bool) -> Vec3 {
     }
 }
 
-/// Tool, space, framing and delete shortcuts. Skipped while typing or flying.
-pub(crate) fn shortcuts(
-    ui: &Ui,
-    state: &mut State,
-    project: &mut Project,
-    nodes: &[NodeState],
-    hovered: bool,
-) {
+/// Handles tool, space and framing shortcuts while the keyboard is available.
+pub(crate) fn shortcuts(ui: &Ui, state: &mut State, project: &mut Project, nodes: &[NodeState]) {
     if ui.ctx().egui_wants_keyboard_input() || state.flying() {
         return;
     }
@@ -229,16 +224,6 @@ pub(crate) fn shortcuts(
     });
     if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F)) {
         frame_selection(state, project, nodes);
-    }
-    if hovered
-        && let Some(index) = project.selected
-        && ui.input_mut(|input| {
-            input.consume_key(Modifiers::NONE, Key::Delete)
-                || input.consume_key(Modifiers::NONE, Key::Backspace)
-        })
-        && project.remove(index).is_ok()
-    {
-        project.selected = None;
     }
 }
 
@@ -303,19 +288,25 @@ fn parent_matrix(nodes: &[NodeState], worlds: &BTreeMap<EntityId, Mat4>, index: 
         .unwrap_or(Mat4::IDENTITY)
 }
 
+/// Resolved authoring geometry and its textures for the spatial view.
+pub(super) struct DrawScene<'a> {
+    pub nodes: &'a [NodeState],
+    pub textures: &'a HashMap<AssetId, egui::TextureHandle>,
+}
+
 /// Draws spatial nodes and handles picking, gizmos and dragging.
 pub(crate) fn draw(
     ui: &Ui,
     painter: &Painter,
     view: View,
-    response: &Response,
-    nodes: &[NodeState],
+    response: Option<&Response>,
+    DrawScene { nodes, textures }: DrawScene<'_>,
     state: &mut State,
     project: &mut Project,
 ) -> Outcome {
     state.view = Some(view);
     let worlds = matrices(nodes);
-    render::solid(painter, &view, nodes, &worlds, state.hovered);
+    render::solid(painter, &view, nodes, &worlds, state.hovered, textures);
     render::overlays(
         painter,
         &view,
@@ -325,6 +316,12 @@ pub(crate) fn draw(
         state.hovered,
     );
 
+    let Some(response) = response else {
+        return Outcome {
+            picked: None,
+            keep_selection: state.navigation.is_some(),
+        };
+    };
     let selected = project
         .selected
         .and_then(|index| nodes.iter().find(|node| node.id.value() as usize == index))

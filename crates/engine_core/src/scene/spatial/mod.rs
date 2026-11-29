@@ -1,6 +1,6 @@
 //! Optional spatial components coexist with the pixel-space scene graph.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -117,6 +117,17 @@ impl Default for FaceUv {
 }
 
 impl FaceUv {
+    /// Maps a unit-square UV into the authored atlas region for a cube face.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `faces` is set and `face` is outside the six face indices.
+    pub fn map(faces: Option<&Self>, face: usize, [u, v]: [f32; 2]) -> [f32; 2] {
+        let [left, top, width, height] =
+            faces.map_or([0.0, 0.0, 1.0, 1.0], |faces| faces.regions[face]);
+        [left + u * width, top + v * height]
+    }
+
     /// Checks that every region stays inside the texture.
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -136,6 +147,16 @@ impl FaceUv {
         Ok(())
     }
 }
+
+/// Face normals and matching UV axes in atlas order.
+pub const CUBE_FACES: [(Vec3, Vec3, Vec3); 6] = [
+    (Vec3::X, Vec3::Y, Vec3::Z),
+    (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z),
+    (Vec3::Y, Vec3::Z, Vec3::X),
+    (Vec3::NEG_Y, Vec3::Z, Vec3::NEG_X),
+    (Vec3::Z, Vec3::X, Vec3::Y),
+    (Vec3::NEG_Z, Vec3::X, Vec3::NEG_Y),
+];
 
 /// Constraint type between two spatial bodies.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +302,11 @@ impl Default for SpatialNode {
 }
 
 impl SpatialNode {
+    /// Selects the resolved material texture with the explicit PNG taking precedence.
+    pub fn material_texture(&self) -> Option<AssetId> {
+        self.texture_asset.or(self.noise_asset)
+    }
+
     /// Returns the parent-relative model matrix.
     pub fn matrix(&self) -> Mat4 {
         let [x, y, z] = self.rotation.map(f32::to_radians);
@@ -302,21 +328,15 @@ impl SpatialNode {
             Some(path) => Some(assets.import_file(&directory.join(path))?),
             None => None,
         };
-        self.noise_asset = match &self.noise {
-            Some(texture) => {
-                let image = if let Some(path) = &texture.baked {
-                    let id = assets.import_file(&directory.join(path))?;
-                    assets
-                        .texture(id)
-                        .context("Missing baked spatial noise texture")?
-                        .clone()
-                } else {
-                    texture.render()?
-                };
-                Some(assets.generated(image))
-            }
-            None => None,
-        };
+        self.noise_asset = self
+            .noise
+            .as_ref()
+            .map(|texture| {
+                texture
+                    .resolve(directory, assets)
+                    .map(|image| assets.generated(image))
+            })
+            .transpose()?;
         Ok(())
     }
 
@@ -565,6 +585,7 @@ mod tests {
         };
         let node = |id, position| NodeState {
             draw_tick: 0,
+            clip: None,
             id: EntityId(id),
             parent: None,
             name: format!("Camera {id}"),

@@ -22,7 +22,7 @@ use script_api::{
     transport::{Link, Mode},
 };
 
-use super::{Command as ScriptCommand, Reply, Script};
+use super::{Command as ScriptCommand, Reply, Script, decode_chunk_bytes, decode_visual_edit};
 
 pub(crate) struct Session {
     child: Child,
@@ -207,16 +207,7 @@ fn decode_command(reply: &Envelope) -> Result<Option<ScriptCommand>> {
                 angle,
             )))
         }
-        Kind::SetText => {
-            let target = reply.detail as u32;
-            let operation = (reply.detail >> 32) as u32;
-            match operation {
-                0 => Ok(Some(ScriptCommand::SetTextStart(target))),
-                13 => Ok(Some(ScriptCommand::SetTextEnd(target))),
-                length @ 1..=12 => Ok(Some(decode_text_chunk(target, length, reply.x, reply.y)?)),
-                _ => anyhow::bail!("Invalid script text operation"),
-            }
-        }
+        Kind::SetText | Kind::SetDesign => Ok(Some(decode_visual_edit(reply)?)),
         Kind::SetLoading if reply.detail <= 1 => {
             Ok(Some(ScriptCommand::ShowLoading(reply.detail == 1)))
         }
@@ -335,33 +326,6 @@ fn decode_command(reply: &Envelope) -> Result<Option<ScriptCommand>> {
         ))),
         _ => anyhow::bail!("Unexpected script reply kind {:?}", reply.kind),
     }
-}
-
-fn packed_text_value(value: f64, maximum: u64) -> Result<u64> {
-    ensure!(
-        value.is_finite() && (0.0..=maximum as f64).contains(&value) && value.fract() == 0.0,
-        "Invalid packed script text"
-    );
-    Ok(value as u64)
-}
-
-fn decode_chunk_bytes(length: u32, x: f64, y: f64) -> Result<([u8; 12], u8)> {
-    ensure!((1..=12).contains(&length), "Invalid script chunk length");
-    let x = packed_text_value(x, (1_u64 << 48) - 1)?;
-    let y = packed_text_value(y, (1_u64 << 48) - 1)?;
-    let mut bytes = [0; 12];
-    for (index, byte) in bytes[..6].iter_mut().enumerate() {
-        *byte = (x >> (index * 8)) as u8;
-    }
-    for (index, byte) in bytes[6..].iter_mut().enumerate() {
-        *byte = (y >> (index * 8)) as u8;
-    }
-    Ok((bytes, length as u8))
-}
-
-fn decode_text_chunk(target: u32, length: u32, x: f64, y: f64) -> Result<ScriptCommand> {
-    let (bytes, length) = decode_chunk_bytes(length, x, y)?;
-    Ok(ScriptCommand::SetTextChunk(target, bytes, length))
 }
 
 fn index(value: f64) -> Result<u32> {
@@ -503,16 +467,12 @@ mod tests {
     fn decodes_text_chunk_length_from_detail_not_payload() -> Result<()> {
         let chunk = *b"Text 1......";
         for length in [1, 6, 12] {
-            let ScriptCommand::SetTextChunk(target, actual, actual_length) =
-                decode_text_chunk(42, length, pack_six(&chunk[..6]), pack_six(&chunk[6..]))?
-            else {
-                anyhow::bail!("Expected a text chunk");
-            };
-            assert_eq!(target, 42);
+            let (actual, actual_length) =
+                decode_chunk_bytes(length, pack_six(&chunk[..6]), pack_six(&chunk[6..]))?;
             assert_eq!(actual_length, length as u8);
             assert_eq!(actual, chunk);
         }
-        assert!(decode_text_chunk(42, 12, 0.0, 12.0 * 2.0_f64.powi(48)).is_err());
+        assert!(decode_chunk_bytes(12, 0.0, 12.0 * 2.0_f64.powi(48)).is_err());
         Ok(())
     }
 }

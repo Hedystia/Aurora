@@ -3,6 +3,8 @@ export { AssetBundle, AudioClip, LoadedAudioClip, LoadedSpriteFrame, Resources, 
 export type { AudioClipCallback, BundleAssets, BundleCallback, BundleProgressCallback, PrefabCallback, SpriteFrameCallback } from "./resources.js";
 import { EventCallback, EventTarget, Input, PointerPhase, ScriptEvent } from "./events.js";
 import { ScheduledCallback } from "./scheduler.js";
+import type { DesignPatch } from "./design.js";
+export type { DesignColor, DesignConstraint, DesignFill, DesignNoise, DesignNoiseLayer, DesignPatch } from "./design.js";
 export { EventPhase, EventTarget, Input, InputEventType, InputRouter, KeyCode, PointerEventType, ScriptEvent, input } from "./events.js";
 export type { EventCallback } from "./events.js";
 export type { PointerPhase } from "./events.js";
@@ -36,6 +38,11 @@ export declare class Node {
     get parent(): NodeRef | null;
     setActive(visible: boolean): void;
     setText(value: string): void;
+    /**
+     * Applies authored design properties to the node bound to this component.
+     * @param patch Properties to replace.
+     */
+    setDesign(patch: DesignPatch): void;
     addComponent(type: string | ComponentConstructor<Component>): void;
     removeComponent(component: Component): void;
     getComponent<T extends Component>(type: ComponentConstructor<T>): T | null;
@@ -192,6 +199,13 @@ export declare class SceneCommands {
     /** Releases one on-demand asset handle. */
     releaseAsset(handle: number): void;
     setText(node: number, value: string): void;
+    /**
+     * Queues a validated design patch for the end of the current callback.
+     * @param node Runtime reference to a design element.
+     * @param patch Authored properties to replace.
+     * @throws When the encoded patch exceeds the queue capacity.
+     */
+    setDesign(node: number, patch: DesignPatch): void;
     /** Persists one project config value as `name\0value` UTF-8 bytes. */
     setConfig(name: string, value: string): void;
     sound(clip: number): void;
@@ -309,6 +323,11 @@ export declare class NodeRef {
     setPosition(x: number, y: number): void;
     setActive(visible: boolean): void;
     setText(value: string): void;
+    /**
+     * Applies authored design properties to this node.
+     * @param patch Properties to replace.
+     */
+    setDesign(patch: DesignPatch): void;
     setSpriteFrame(frame: SpriteFrame): void;
     setParent(parent: NodeRef | null): void;
     removeFromParent(): void;

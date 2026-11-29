@@ -7,6 +7,9 @@ export type { AudioClipCallback, BundleAssets, BundleCallback, BundleProgressCal
 
 import { EventCallback, EventPhase, EventTarget, Input, InputEventType, PointerPhase, ScriptEvent, input } from "./events.ts";
 import { ScheduledCallback, Scheduler } from "./scheduler.ts";
+import type { DesignPatch } from "./design/index.ts";
+
+export type { DesignColor, DesignConstraint, DesignFill, DesignNoise, DesignNoiseLayer, DesignPatch } from "./design/index.ts";
 
 export { EventPhase, EventTarget, Input, InputEventType, InputRouter, KeyCode, PointerEventType, ScriptEvent, input } from "./events.ts";
 export type { EventCallback } from "./events.ts";
@@ -61,6 +64,14 @@ export class Node {
   setText(value: string): void {
     if (this.sceneCommands === null) throw new Error("Node is not bound");
     this.sceneCommands.setText(this.sceneIndex, value);
+  }
+  /**
+   * Applies authored design properties to the node bound to this component.
+   * @param patch Properties to replace.
+   */
+  setDesign(patch: DesignPatch): void {
+    if (this.sceneCommands === null) throw new Error("Node is not bound");
+    this.sceneCommands.setDesign(this.sceneIndex, patch);
   }
   addComponent(type: string | ComponentConstructor<Component>): void {
     if (this.sceneCommands === null) throw new Error("Node is not bound");
@@ -579,51 +590,29 @@ export class SceneCommands {
     if (typeof value !== "string") throw new Error("Text content must be a string");
     const bytes = new TextEncoder().encode(value);
     if (bytes.length > 1512) throw new Error("Text content exceeds the 1512-byte limit");
-    const buffer = callbackSceneCommands ?? this;
-    const edits = Math.ceil(bytes.length / 12) + 2;
-    if (buffer.edits.length + edits > 128) {
-      throw new Error("Text replacement exceeds the scene command limit");
-    }
     scriptScene.assertTextNode(node);
-    this.push(13, node, 0, 0);
-    for (let offset = 0; offset < bytes.length; offset += 12) {
-      const chunk = bytes.subarray(offset, offset + 12);
-      const packed = (start: number): number => {
-        let value = 0;
-        for (let index = 0; index < 6; index++) {
-          value += (chunk[start + index] ?? 0) * 2 ** (index * 8);
-        }
-        return value;
-      };
-      const packedY = packed(6) + chunk.length * 2 ** 48;
-      this.push(14, node, packed(0), packedY);
-    }
-    this.push(15, node, 0, 0);
+    this.queueChunks([13, 14, 15], node, bytes, "Text replacement");
     scriptScene.setNodeText(node, value);
   }
+
+  /**
+   * Queues a validated design patch for the end of the current callback.
+   * @param node Runtime reference to a design element.
+   * @param patch Authored properties to replace.
+   * @throws When the encoded patch exceeds the queue capacity.
+   */
+  setDesign(node: number, patch: DesignPatch): void {
+    const bytes = new TextEncoder().encode(JSON.stringify(patch));
+    this.queueChunks([35, 36, 37], node, bytes, "Design update");
+    scriptScene.updateDesignText(node, patch);
+  }
+
   /** Persists one project config value as `name\0value` UTF-8 bytes. */
   setConfig(name: string, value: string): void {
     if (typeof name !== "string" || typeof value !== "string") throw new Error("Config requires strings");
     const bytes = new TextEncoder().encode(`${name}\0${value}`);
     if (bytes.length > 1512) throw new Error("Config entry exceeds the 1512-byte limit");
-    const buffer = callbackSceneCommands ?? this;
-    const edits = Math.ceil(bytes.length / 12) + 2;
-    if (buffer.edits.length + edits > 128) {
-      throw new Error("Config update exceeds the scene command limit");
-    }
-    this.push(16, 0, 0, 0);
-    for (let offset = 0; offset < bytes.length; offset += 12) {
-      const chunk = bytes.subarray(offset, offset + 12);
-      const packed = (start: number): number => {
-        let value = 0;
-        for (let index = 0; index < 6; index++) {
-          value += (chunk[start + index] ?? 0) * 2 ** (index * 8);
-        }
-        return value;
-      };
-      this.push(17, 0, packed(0), packed(6) + chunk.length * 2 ** 48);
-    }
-    this.push(18, 0, 0, 0);
+    this.queueChunks([16, 17, 18], 0, bytes, "Config update");
     config.set(name, value);
   }
   sound(clip: number): void { this.push(3, clip, 0, 0); }
@@ -914,6 +903,11 @@ export class NodeRef {
   }
   setActive(visible: boolean): void { this.commands.show(this.index, visible); }
   setText(value: string): void { this.commands.setText(this.index, value); }
+  /**
+   * Applies authored design properties to this node.
+   * @param patch Properties to replace.
+   */
+  setDesign(patch: DesignPatch): void { this.commands.setDesign(this.index, patch); }
   setSpriteFrame(frame: SpriteFrame): void { this.commands.setSpriteFrame(this, frame); }
   setParent(parent: NodeRef | null): void { this.commands.reparent(this.index, parent); }
   removeFromParent(): void { this.commands.reparent(this.index, null); }
@@ -1599,6 +1593,21 @@ class ScriptScene {
     this.assertTextNode(reference);
     this.textContents.set(reference, value);
   }
+  /**
+   * Keeps local text reads consistent with queued design changes.
+   * @param reference Runtime node reference.
+   * @param patch Properties supplied by the script.
+   */
+  updateDesignText(reference: number, patch: DesignPatch): void {
+    if (patch.element !== undefined && patch.element !== "text") {
+      this.textContents.delete(reference);
+    } else if (patch.text !== undefined && (patch.element === "text" || this.textContents.has(reference))) {
+      this.textContents.set(reference, patch.text);
+    } else if (patch.element === "text" && !this.textContents.has(reference)) {
+      this.textContents.set(reference, "Text");
+    }
+  }
+
   assertTextNode(reference: number): void {
     if (!this.textContents.has(reference)) throw new Error("Node does not have a Text visual");
   }

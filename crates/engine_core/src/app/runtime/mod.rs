@@ -26,7 +26,7 @@ use crate::{
     render::{Cube, Frame},
     save::parent_dir,
     scene::{Affine2D, NodeState, Sprite, SpriteAppearance, Transform2D},
-    scripting::{Command, Script, Session},
+    scripting::{Command, Script, Session, VISUAL_EDIT_BYTES, VisualEdit},
 };
 
 use self::prefab_scripts::{Mutation, RuntimeBinding};
@@ -86,7 +86,7 @@ impl Runtime {
                 bindings: BTreeMap::new(),
                 pointers: BTreeMap::new(),
                 mutations: VecDeque::new(),
-                pending_text: BTreeMap::new(),
+                pending_visual_edits: BTreeMap::new(),
                 pending_sprites: BTreeMap::new(),
                 pending_audio: BTreeMap::new(),
                 pending_prefabs: BTreeMap::new(),
@@ -196,6 +196,7 @@ impl Runtime {
                 if let Some(sprite) = &game.loading {
                     nodes.push(NodeState {
                         draw_tick: game.director.ticks(),
+                        clip: None,
                         id: EntityId(u64::MAX),
                         parent: None,
                         name: "Loading".into(),
@@ -310,7 +311,7 @@ pub(super) struct Authored {
     /// Hit node reference and last position captured for each active pointer identity.
     pointers: BTreeMap<u64, (u32, [f32; 2])>,
     mutations: VecDeque<Mutation>,
-    pending_text: BTreeMap<u32, Vec<u8>>,
+    pending_visual_edits: BTreeMap<u32, (VisualEdit, Vec<u8>)>,
     pending_sprites: BTreeMap<u32, Vec<u8>>,
     pending_audio: BTreeMap<u32, Vec<u8>>,
     pending_prefabs: BTreeMap<u32, Vec<u8>>,
@@ -346,7 +347,7 @@ impl Authored {
         self.bindings.clear();
         self.pointers.clear();
         self.mutations.clear();
-        self.pending_text.clear();
+        self.pending_visual_edits.clear();
         self.pending_sprites.clear();
         self.pending_audio.clear();
         self.pending_prefabs.clear();
@@ -949,35 +950,44 @@ impl Authored {
                 self.move_node(self.target(index)?, position)?;
                 return Ok(true);
             }
-            Command::SetTextStart(reference) => {
+            Command::VisualEditStart(reference, edit) => {
                 self.target(reference as usize)?;
-                anyhow::ensure!(
-                    self.pending_text.insert(reference, Vec::new()).is_none(),
-                    "Text replacement is already in progress"
-                );
+                let Entry::Vacant(entry) = self.pending_visual_edits.entry(reference) else {
+                    anyhow::bail!("Visual edit is already in progress");
+                };
+                entry.insert((edit, Vec::new()));
                 return Ok(true);
             }
-            Command::SetTextChunk(reference, bytes, length) => {
-                let text = self
-                    .pending_text
+            Command::VisualEditChunk(reference, edit, bytes, length) => {
+                let (pending, payload) = self
+                    .pending_visual_edits
                     .get_mut(&reference)
-                    .context("Text chunk has no matching start")?;
+                    .context("Visual edit chunk has no matching start")?;
                 let length = usize::from(length);
-                anyhow::ensure!(
-                    (1..=bytes.len()).contains(&length) && text.len() + length <= 1512,
-                    "Script text exceeds its size limit"
+                ensure!(*pending == edit, "Mismatched visual edit kind");
+                ensure!(
+                    (1..=bytes.len()).contains(&length)
+                        && payload.len() + length <= VISUAL_EDIT_BYTES,
+                    "Script visual edit exceeds its size limit"
                 );
-                text.extend_from_slice(&bytes[..length]);
+                payload.extend_from_slice(&bytes[..length]);
                 return Ok(true);
             }
-            Command::SetTextEnd(reference) => {
-                let bytes = self
-                    .pending_text
+            Command::VisualEditEnd(reference, edit) => {
+                let (pending, bytes) = self
+                    .pending_visual_edits
                     .remove(&reference)
-                    .context("Text end has no matching start")?;
-                let text = String::from_utf8(bytes).context("Script text is not valid UTF-8")?;
-                self.director
-                    .set_text(self.target(reference as usize)?, text)?;
+                    .context("Visual edit end has no matching start")?;
+                ensure!(pending == edit, "Mismatched visual edit kind");
+                let target = self.target(reference as usize)?;
+                match edit {
+                    VisualEdit::Text => {
+                        let text =
+                            String::from_utf8(bytes).context("Script text is not valid UTF-8")?;
+                        self.director.set_text(target, text)?;
+                    }
+                    VisualEdit::Design => self.director.patch_design(target, &bytes)?,
+                }
                 return Ok(true);
             }
             Command::ShowLoading(visible) => {
@@ -1600,22 +1610,19 @@ impl Authored {
     /// Returns the script reference of the topmost visible sprite under the pointer.
     fn pointer_target(&self, position: [f32; 2], viewport: [u32; 2]) -> Result<Option<u32>> {
         let point = self.pointer_world(position, viewport);
+        let camera = self.director.display().camera();
+        if (0..2)
+            .any(|axis| (point[axis] - camera.center[axis]).abs() > camera.design_size[axis] * 0.5)
+        {
+            return Ok(None);
+        }
         let mut nodes = self.director.scene().snapshot()?;
         nodes.sort_by_key(|node| node.appearance.map_or(0, |appearance| appearance.layer));
-        let target = nodes.iter().rev().find(|node| {
-            let Some(sprite) = node.sprite else {
-                return false;
-            };
-            if !node.visible {
-                return false;
-            }
-            let corners = node
-                .appearance
-                .unwrap_or_default()
-                .corners(sprite.size)
-                .map(|corner| node.world.point(corner));
-            contains_pointer(corners, point)
-        });
+        let tick = self.director.ticks();
+        let target = nodes
+            .iter()
+            .rev()
+            .find(|node| node.hits_sprite(point, tick));
         Ok(target.and_then(|node| self.director.script_reference(node.id)))
     }
 
@@ -1714,22 +1721,4 @@ impl Authored {
         }
         Ok(())
     }
-}
-
-// Convex quad containment preserves the renderer's transform, anchor, and skew.
-fn contains_pointer(corners: [[f32; 2]; 4], point: [f32; 2]) -> bool {
-    let [a, b, c, d] = corners;
-    let cross = |from: [f32; 2], to: [f32; 2], p: [f32; 2]| {
-        (to[0] - from[0]) * (p[1] - from[1]) - (to[1] - from[1]) * (p[0] - from[0])
-    };
-    if cross(a, b, c) == 0.0 {
-        return false;
-    }
-    let sides = [
-        cross(a, b, point),
-        cross(b, d, point),
-        cross(d, c, point),
-        cross(c, a, point),
-    ];
-    sides.iter().all(|&side| side >= 0.0) || sides.iter().all(|&side| side <= 0.0)
 }

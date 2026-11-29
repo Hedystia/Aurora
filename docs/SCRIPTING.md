@@ -71,6 +71,45 @@ tween(this.node)
 
 `NodeRef.setText(value)` and `Node.setText(value)` replace the content of an authored Text visual at runtime. Rich Text replacement keeps the first run's style and replaces all remaining runs with the new content. The UTF-8 content limit is 1512 bytes per edit.
 
+## Design elements
+
+Use `DesignRef` for an Inspector reference to a Frame, Rectangle, Ellipse, Line,
+Design Text, Image, or Group. A bound `Node` or any `NodeRef` also exposes
+`setDesign(patch)`. To create UI at runtime, call `this.scene.createNode(parent)`
+and supply `element` in the first patch.
+
+```ts
+import { Component, DesignRef, Ref, property } from "aurora";
+
+export class Panel extends Component {
+  @property({ type: Ref.Design })
+  panel: DesignRef | null = null;
+
+  start(): void {
+    if (!this.panel) return;
+    this.panel.setDesign({ clips_content: true, appearance: { opacity: 240 } });
+
+    const label = this.scene.createNode(this.panel);
+    label.setDesign({
+      element: "text",
+      size: [200, 24],
+      text: "Your changes were saved.",
+      text_auto_height: true,
+      text_align: "center",
+    });
+  }
+}
+```
+
+`DesignPatch` uses the scene's property names and design pixels. Omitted fields
+keep their values. A supplied fill, stroke, shadow, or auto-layout object replaces
+that property. Entries within `appearance` are patched independently. Continue
+using `setPosition`, `setAngle`, and `setScale` for transforms. The runtime
+applies patches at the end of the callback and reflows affected elements.
+A callback has a shared 128-command limit, so one design patch can occupy up to
+1512 UTF-8 JSON bytes when the queue is empty. Use scene-relative paths to PNG
+files available to the player for image elements and noise layers.
+
 ## Gesture recognizers
 
 `new GestureDetector(node, options?)` listens to a node's touch stream and emits `tap`, `doubleTap`, `longPress`, `pan` and `swipe` through `detector.on(type, callback)`. Options set `tapDistance` (12 node-local pixels by default), `longPressSeconds` (0.5) and `swipeDistance` (24). `GestureEvent` exposes the node-local point plus `deltaX`, `deltaY` and, for swipes, a `direction` of `left`, `right`, `up` or `down`. Gesture timers advance on the fixed tick, so callers do not need their own timer, and `destroy()` removes the node listeners. A scene start clears all live detectors. Gesture callbacks are ordinary script callbacks; they cannot block the player's reply.

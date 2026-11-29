@@ -4,14 +4,18 @@
 //! painted far-to-near. This is plenty for authoring scenes and keeps the
 //! editor independent of the player's renderer.
 
-use std::collections::BTreeMap;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
-use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Vec2, pos2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, TextureHandle, TextureId, Vec2, pos2};
 use engine_core::{
+    assets::AssetId,
     ecs::EntityId,
     scene::{
         NodeState,
-        spatial::{Body, Collider, Role, SpatialNode},
+        spatial::{Body, CUBE_FACES, Collider, FaceUv, Role, SpatialNode},
     },
 };
 use glam::{Mat4, Vec3};
@@ -50,47 +54,47 @@ pub(crate) struct Hit {
     pub distance: f32,
 }
 
-/// Local-space vertices and triangles of a shaded node.
-///
-/// Cube faces are split into roughly one-metre tiles so that painter's-order
-/// sorting stays correct when a large floor meets small props.
-fn shape(spatial: &SpatialNode) -> Option<(Vec<Vec3>, std::borrow::Cow<'_, [u32]>)> {
+/// Local-space vertices, triangles and optional material coordinates.
+struct Shape<'a> {
+    vertices: Vec<Vec3>,
+    indices: Cow<'a, [u32]>,
+    uvs: Option<Cow<'a, [[f32; 2]]>>,
+}
+
+/// Gets the geometry needed for drawing or picking a shaded node.
+fn shape(spatial: &SpatialNode, textured: bool) -> Option<Shape<'_>> {
     match spatial.role {
-        Role::Cube => {
-            let (vertices, indices) = tiled_cube(spatial.scale);
-            Some((vertices, indices.into()))
-        }
-        Role::Mesh => spatial.geometry.as_ref().map(|geometry| {
-            (
-                geometry.positions.iter().copied().map(Vec3::from).collect(),
-                geometry.indices.as_slice().into(),
-            )
+        Role::Cube => Some(tiled_cube(spatial.scale, spatial.faces.as_ref(), textured)),
+        Role::Mesh => spatial.geometry.as_ref().map(|geometry| Shape {
+            vertices: geometry.positions.iter().copied().map(Vec3::from).collect(),
+            indices: geometry.indices.as_slice().into(),
+            uvs: geometry
+                .uvs
+                .as_deref()
+                .filter(|_| textured)
+                .map(Cow::Borrowed),
         }),
         _ => None,
     }
 }
 
-/// A unit cube with counter-clockwise outward faces tiled by world size.
-fn tiled_cube(scale: [f32; 3]) -> (Vec<Vec3>, Vec<u32>) {
+/// Builds outward-facing tiles, sharing the runtime's UV basis and face order.
+fn tiled_cube(scale: [f32; 3], faces: Option<&FaceUv>, textured: bool) -> Shape<'static> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    // (normal, u, v) with u x v = normal.
-    for (normal, u, v) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)]
-        .into_iter()
-        .flat_map(|(n, u, v)| [(n, u, v, 1.0), (n, v, u, -1.0)])
-        .map(|(n, u, v, sign)| {
-            let axis = |index: usize| Vec3::AXES[index];
-            ((axis(n) * sign, n), (axis(u), u), (axis(v), v))
-        })
-    {
-        let tiles = |axis: usize| (scale[axis].abs().ceil() as u32).clamp(1, 16);
-        let (columns, rows) = (tiles(u.1), tiles(v.1));
+    let mut uvs = textured.then(Vec::new);
+    for (face, (normal, u, v)) in CUBE_FACES.into_iter().enumerate() {
+        let tiles = |axis: Vec3| (Vec3::from(scale).dot(axis).abs().ceil() as u32).clamp(1, 16);
+        let (columns, rows) = (tiles(u), tiles(v));
         let start = vertices.len() as u32;
         for row in 0..=rows {
             for column in 0..=columns {
-                let s = column as f32 / columns as f32 - 0.5;
-                let t = row as f32 / rows as f32 - 0.5;
-                vertices.push(normal.0 * 0.5 + u.0 * s + v.0 * t);
+                let s = column as f32 / columns as f32;
+                let t = row as f32 / rows as f32;
+                vertices.push(normal * 0.5 + u * (s - 0.5) + v * (t - 0.5));
+                if let Some(uvs) = &mut uvs {
+                    uvs.push(FaceUv::map(faces, face, [s, t]));
+                }
             }
         }
         let at = |column: u32, row: u32| start + row * (columns + 1) + column;
@@ -106,7 +110,11 @@ fn tiled_cube(scale: [f32; 3]) -> (Vec<Vec3>, Vec<u32>) {
             }
         }
     }
-    (vertices, indices)
+    Shape {
+        vertices,
+        indices: indices.into(),
+        uvs: uvs.map(Cow::Owned),
+    }
 }
 
 /// Local bounding box corners of a node's geometry (unit cube by default).
@@ -169,6 +177,13 @@ fn shade(color: [f32; 3], normal: Vec3, view: &View, highlight: bool) -> Color32
     )
 }
 
+struct Triangle {
+    depth: f32,
+    points: [Pos2; 3],
+    color: Color32,
+    material: Option<(TextureId, [Pos2; 3])>,
+}
+
 /// Paints every visible cube and mesh as flat-shaded, depth-sorted triangles.
 pub(crate) fn solid(
     painter: &Painter,
@@ -176,14 +191,24 @@ pub(crate) fn solid(
     nodes: &[NodeState],
     worlds: &BTreeMap<EntityId, Mat4>,
     hovered: Option<usize>,
+    textures: &HashMap<AssetId, TextureHandle>,
 ) {
-    let mut triangles: Vec<(f32, [Pos2; 3], Color32)> = Vec::new();
+    let mut triangles = Vec::new();
     let mut fallback = Vec::new();
     for node in nodes.iter().filter(|node| node.visible) {
         let (Some(spatial), Some(world)) = (&node.spatial, worlds.get(&node.id)) else {
             continue;
         };
-        let Some((vertices, indices)) = shape(spatial) else {
+        let texture = spatial
+            .material_texture()
+            .and_then(|id| textures.get(&id))
+            .map(TextureHandle::id);
+        let Some(Shape {
+            vertices,
+            indices,
+            uvs,
+        }) = shape(spatial, texture.is_some())
+        else {
             continue;
         };
         if triangles.len() + indices.len() / 3 > TRIANGLE_BUDGET {
@@ -218,19 +243,49 @@ pub(crate) fn solid(
             }
             let normal = normal.normalize_or_zero();
             let projected = [*pa, *pb, *pc].map(|point| view.project_clamped(point));
-            triangles.push((
-                (depths[a] + depths[b] + depths[c]) / 3.0,
-                projected,
-                shade(spatial.color, normal, view, hovered == Some(index)),
-            ));
+            let material = texture.map(|id| {
+                let uv = [a, b, c].map(|index| {
+                    let [u, v] = uvs.as_deref().map_or([0.0; 2], |uvs| uvs[index]);
+                    pos2(u, v)
+                });
+                (id, uv)
+            });
+            triangles.push(Triangle {
+                depth: (depths[a] + depths[b] + depths[c]) / 3.0,
+                points: projected,
+                color: shade(spatial.color, normal, view, hovered == Some(index)),
+                material,
+            });
         }
     }
-    triangles.sort_by(|left, right| right.0.total_cmp(&left.0));
+    triangles.sort_by(|left, right| right.depth.total_cmp(&left.depth));
     let mut mesh = Mesh::default();
-    for (_, points, color) in triangles {
+    for Triangle {
+        points,
+        color,
+        material,
+        ..
+    } in triangles
+    {
+        let texture = material.map_or(TextureId::default(), |(id, _)| id);
+        if mesh.texture_id != texture {
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
+            }
+            mesh = Mesh::with_texture(texture);
+        }
         let start = mesh.vertices.len() as u32;
-        for point in points {
-            mesh.colored_vertex(point, color);
+        if let Some((_, uv)) = material {
+            mesh.vertices.extend(
+                points
+                    .into_iter()
+                    .zip(uv)
+                    .map(|(pos, uv)| egui::epaint::Vertex { pos, uv, color }),
+            );
+        } else {
+            for point in points {
+                mesh.colored_vertex(point, color);
+            }
         }
         mesh.add_triangle(start, start + 1, start + 2);
     }
@@ -443,7 +498,10 @@ pub(crate) fn pick(
             continue;
         };
         let index = node.id.value() as usize;
-        if let Some((vertices, indices)) = shape(spatial) {
+        if let Some(Shape {
+            vertices, indices, ..
+        }) = shape(spatial, false)
+        {
             let inverse = world.inverse();
             let local_origin = inverse.transform_point3(origin);
             let local_direction = inverse.transform_vector3(direction);
@@ -578,7 +636,11 @@ mod tests {
 
     #[test]
     fn tiled_cube_triangles_face_outward() {
-        let (corners, indices) = tiled_cube([3.0, 1.0, 2.0]);
+        let Shape {
+            vertices: corners,
+            indices,
+            ..
+        } = tiled_cube([3.0, 1.0, 2.0], None, false);
         assert!(indices.len() > 36);
         for triangle in indices.as_chunks::<3>().0 {
             let [a, b, c] = [0, 1, 2].map(|corner| corners[triangle[corner] as usize]);
@@ -586,5 +648,54 @@ mod tests {
             let center = (a + b + c) / 3.0;
             assert!(normal.dot(center) > 0.0, "inward triangle {triangle:?}");
         }
+    }
+
+    /// Checks that each tiled editor face samples the runtime atlas region, in matching orientation.
+    #[test]
+    fn tiled_cube_preserves_face_atlas_bounds() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let faces = FaceUv {
+            regions: std::array::from_fn(|index| {
+                [
+                    (index % 3) as f32 * 0.25,
+                    (index / 3) as f32 * 0.5,
+                    0.25,
+                    0.5,
+                ]
+            }),
+        };
+        let Shape {
+            vertices,
+            uvs,
+            indices,
+        } = tiled_cube([3.0, 2.0, 1.0], Some(&faces), true);
+        let uvs = uvs.context("Missing cube UVs")?;
+        for (face, (normal, u, v)) in CUBE_FACES.into_iter().enumerate() {
+            let negative = normal * 0.5 - u * 0.5 - v * 0.5;
+            let positive = normal * 0.5 + u * 0.5 + v * 0.5;
+            let [left, top, width, height] = faces.regions[face];
+            let mut found_face = false;
+            for triangle in indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|index| vertices[index as usize]);
+                if [a, b, c].iter().all(|point| point.dot(normal) == 0.5) {
+                    found_face = true;
+                    for &index in triangle {
+                        let pos = vertices[index as usize];
+                        let [s, t] = uvs[index as usize];
+                        assert!((left..=left + width).contains(&s));
+                        assert!((top..=top + height).contains(&t));
+                        if pos == negative {
+                            assert_eq!([s, t], [left, top]);
+                        }
+                        if pos == positive {
+                            assert_eq!([s, t], [left + width, top + height]);
+                        }
+                    }
+                }
+            }
+            assert!(found_face);
+        }
+        Ok(())
     }
 }

@@ -9,43 +9,14 @@ use std::path::{Path, PathBuf};
 
 use ab_glyph::{Font, FontArc, ScaleFont};
 
-/// Wraps text to a pixel width, keeping whole words together.
-fn wrap_text(font: &FontArc, text: &str, size: u32, width: f32) -> String {
-    if width <= 0.0 {
-        return text.to_owned();
-    }
-    let scaled = font.as_scaled(size as f32);
-    let mut output = String::new();
-    for (row, line) in text.split('\n').enumerate() {
-        if row > 0 {
-            output.push('\n');
-        }
-        let mut used = 0.0_f32;
-        let mut first = true;
-        for word in line.split_whitespace() {
-            let advance = |character: char| scaled.h_advance(scaled.glyph_id(character));
-            let width_of_word = word.chars().map(advance).sum::<f32>();
-            if !first && used + width_of_word > width {
-                output.push('\n');
-                used = 0.0;
-                first = true;
-            }
-            if !first {
-                output.push(' ');
-                used += advance(' ');
-            }
-            output.push_str(word);
-            used += width_of_word;
-            first = false;
-        }
-    }
-    output
-}
 use anyhow::{Context, Result, ensure};
 use image::{Rgba, RgbaImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use crate::{assets::Assets, save::noise::Noise};
+
+mod layout;
+pub use layout::{Bounds, constrain_resize};
 
 /// Shape or container kind in a design document.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -140,11 +111,11 @@ pub enum TextAlign {
     End,
 }
 
-/// Figma-style auto layout applied to direct children by the editor.
+/// Placement settings for direct children of a design container.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoLayout {
-    /// Layout direction; `None` leaves children freely positioned.
+    /// Place children along X when true, otherwise along Y.
     pub horizontal: bool,
     /// Whether this container has auto layout enabled.
     pub enabled: bool,
@@ -200,10 +171,12 @@ pub struct Design {
     pub text_color: [u8; 4],
     /// Text alignment.
     pub text_align: TextAlign,
-    /// Width in design pixels at which text wraps; zero disables wrapping.
+    /// Maximum wrap width in design pixels. Zero uses the element width.
     pub text_wrap: f32,
     /// Shrink the font so wrapped text fits the element height.
     pub text_auto_fit: bool,
+    /// Grow the element height to fit wrapped text at its authored font size.
+    pub text_auto_height: bool,
     /// Source image for image elements, relative to the document.
     pub png: Option<PathBuf>,
     /// Auto layout settings for frames and groups.
@@ -230,6 +203,7 @@ impl Default for Design {
             text_align: TextAlign::Start,
             text_wrap: 0.0,
             text_auto_fit: true,
+            text_auto_height: false,
             png: None,
             layout: AutoLayout::default(),
             constraints: [Constraint::Start; 2],
@@ -239,6 +213,16 @@ impl Default for Design {
 }
 
 impl Design {
+    /// Creates a fresh design element with the standard defaults for its kind.
+    pub fn for_kind(kind: DesignKind) -> Self {
+        Self {
+            kind,
+            clips_content: kind == DesignKind::Frame,
+            text_auto_height: kind == DesignKind::Text,
+            ..Self::default()
+        }
+    }
+
     /// Checks document settings independently of external resources.
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -291,6 +275,45 @@ impl Design {
         Ok(())
     }
 
+    /// Returns the visible layout size after resolving automatic text height.
+    pub fn layout_size(&self) -> [f32; 2] {
+        self.layout_size_for_width(None)
+    }
+
+    /// Measures the visible layout size with an optional parent width limit.
+    pub fn layout_size_for_width(&self, parent_width: Option<f32>) -> [f32; 2] {
+        if self.kind == DesignKind::Text && self.text_auto_height {
+            let [width, height] = self.size.map(|axis| axis.clamp(1.0, 4096.0).round() as u32);
+            if width > 0
+                && height > 0
+                && (1..=256).contains(&self.font_size)
+                && let Ok(text) = self.text_layout(height, parent_width)
+            {
+                return [width as f32, text.height as f32];
+            }
+        }
+        self.size
+    }
+
+    /// Returns the child text wrapping limit for enabled container layouts.
+    pub(crate) fn child_wrap_width(&self) -> Option<f32> {
+        self.kind
+            .is_container()
+            .then(|| self.layout.wrap_width(self.size[0]))
+            .flatten()
+    }
+
+    /// Computes the effective text wrap width without modifying authored properties.
+    pub fn wrap_width(&self, parent: Option<f32>) -> f32 {
+        let width = self.size[0].round().max(1.0);
+        let authored = if self.text_wrap > 0.0 {
+            self.text_wrap
+        } else {
+            width
+        };
+        authored.min(width).min(parent.unwrap_or(width))
+    }
+
     /// Bakes the element into one RGBA texture in design pixels.
     pub(crate) fn resolve(&self, dir: &Path, assets: &mut Assets) -> Result<RgbaImage> {
         self.validate()?;
@@ -298,8 +321,12 @@ impl Design {
             return Ok(RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0])));
         }
         let width = self.size[0].round().max(1.0) as u32;
-        let height = self.size[1].round().max(1.0) as u32;
-        let mut image = self.fill_image(width, height)?;
+        let minimum_height = self.size[1].round().max(1.0) as u32;
+        let text = (self.kind == DesignKind::Text)
+            .then(|| self.text_layout(minimum_height, None))
+            .transpose()?;
+        let height = text.as_ref().map_or(minimum_height, |text| text.height);
+        let mut image = self.fill_image(width, height, dir, assets)?;
         match self.kind {
             DesignKind::Image => {
                 let id = if let Some(png) = &self.png {
@@ -313,36 +340,9 @@ impl Design {
                 imageops::overlay(&mut image, &scaled, 0, 0);
             }
             DesignKind::Text => {
-                let font = FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)?;
-                let mut font_size = self.font_size;
-                let mut wrapped = wrap_text(&font, &self.text, font_size, self.text_wrap);
-                if self.text_auto_fit {
-                    while font_size > 1
-                        && wrapped.lines().count() as f32 * font_size as f32 * 1.25 > height as f32
-                    {
-                        font_size -= 1;
-                        wrapped = wrap_text(&font, &self.text, font_size, self.text_wrap);
-                    }
+                if let Some(text) = text {
+                    text.paint(self, &mut image)?;
                 }
-                let text = super::raster_text(
-                    &font,
-                    &[super::Span {
-                        text: wrapped,
-                        size: font_size,
-                        color: self.text_color,
-                    }],
-                )?;
-                let x = match self.text_align {
-                    TextAlign::Start => 0,
-                    TextAlign::Center => (width as i64 - text.width() as i64) / 2,
-                    TextAlign::End => width as i64 - text.width() as i64,
-                };
-                let y = if self.text_auto_fit {
-                    (height as i64 - text.height() as i64) / 2
-                } else {
-                    0
-                };
-                imageops::overlay(&mut image, &text, x, y.max(0));
             }
             _ => {}
         }
@@ -350,7 +350,47 @@ impl Design {
         Ok(image)
     }
 
-    fn fill_image(&self, width: u32, height: u32) -> Result<RgbaImage> {
+    /// Measures the box and wraps into lines at the chosen font size.
+    fn text_layout(&self, minimum_height: u32, parent_width: Option<f32>) -> Result<TextLayout> {
+        let font = FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT)?;
+        let wrap_width = self.wrap_width(parent_width);
+        let mut size = self.font_size;
+        if self.text_auto_fit && !self.text_auto_height {
+            let (mut lo, mut hi) = (1, size);
+            while lo < hi {
+                let candidate = (lo + hi).div_ceil(2);
+                let lines = wrap_text(&font, &self.text, candidate, wrap_width);
+                if lines.len() as u32 * candidate <= minimum_height {
+                    lo = candidate;
+                } else {
+                    hi = candidate - 1;
+                }
+            }
+            size = lo;
+        }
+        let lines = wrap_text(&font, &self.text, size, wrap_width);
+        let content_height = lines.len() as u32 * size;
+        let height = if self.text_auto_height {
+            minimum_height.max(content_height).min(4096)
+        } else {
+            minimum_height
+        };
+        Ok(TextLayout {
+            font,
+            lines,
+            size,
+            height,
+            content_height,
+        })
+    }
+
+    fn fill_image(
+        &self,
+        width: u32,
+        height: u32,
+        dir: &Path,
+        assets: &mut Assets,
+    ) -> Result<RgbaImage> {
         let mut image = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
         match &self.fill {
             Fill::Solid(color) => {
@@ -361,7 +401,7 @@ impl Design {
                 }
             }
             Fill::Noise(texture) => {
-                let source = texture.render()?;
+                let source = texture.resolve(dir, assets)?;
                 image = imageops::resize(&source, width, height, imageops::FilterType::Nearest);
             }
             Fill::Linear { start, end, angle } => {
@@ -438,6 +478,84 @@ impl Design {
     }
 }
 
+struct TextLayout {
+    font: FontArc,
+    lines: Vec<String>,
+    size: u32,
+    height: u32,
+    content_height: u32,
+}
+
+impl TextLayout {
+    /// Rasterizes each visible line so horizontal alignment applies to the line itself.
+    fn paint(self, design: &Design, image: &mut RgbaImage) -> Result<()> {
+        let offset = if design.text_auto_fit && !design.text_auto_height {
+            self.height.saturating_sub(self.content_height) / 2
+        } else {
+            0
+        };
+        for (line, y) in self
+            .lines
+            .into_iter()
+            .zip((offset..self.height).step_by(self.size as usize))
+        {
+            if line.is_empty() {
+                continue;
+            }
+            let text = super::raster_text(
+                &self.font,
+                &[super::Span {
+                    text: line,
+                    size: self.size,
+                    color: design.text_color,
+                }],
+            )?;
+            let available = i64::from(image.width()) - i64::from(text.width());
+            let x = match design.text_align {
+                TextAlign::Start => 0,
+                TextAlign::Center => available / 2,
+                TextAlign::End => available,
+            };
+            imageops::overlay(image, &text, x, i64::from(y));
+        }
+        Ok(())
+    }
+}
+
+/// Wraps at word boundaries and breaks long words when they cannot fit a line.
+fn wrap_text(font: &FontArc, text: &str, size: u32, limit: f32) -> Vec<String> {
+    let scaled = font.as_scaled(size as f32);
+    let advance = |c| scaled.h_advance(scaled.glyph_id(c));
+    let space = advance(' ');
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut used = 0.0;
+        for word in paragraph.split_whitespace() {
+            let width = word.chars().map(advance).sum::<f32>();
+            if !line.is_empty() && used + space + width > limit {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+                used += space;
+            }
+            for character in word.chars() {
+                let width = advance(character);
+                if !line.is_empty() && width > 0.0 && used + width > limit {
+                    lines.push(std::mem::take(&mut line));
+                    used = 0.0;
+                }
+                line.push(character);
+                used += width;
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +585,32 @@ mod tests {
         assert_eq!(image.dimensions(), (64, 64));
         assert_eq!(image.get_pixel(32, 32).0, [255, 0, 0, 255]);
         assert_eq!(image.get_pixel(0, 0).0[3], 0);
+        Ok(())
+    }
+
+    /// Long words and hard breaks grow an auto-height text box at its authored size.
+    #[test]
+    fn design_text_wraps_long_words_and_respects_parent_width() -> Result<()> {
+        let text = Design {
+            kind: DesignKind::Text,
+            text: "alphabetwithoutanyspaces\n\nlast line".into(),
+            size: [256.0, 8.0],
+            font_size: 16,
+            text_auto_height: true,
+            ..Default::default()
+        };
+        let wide = text.layout_size()[1];
+        let narrow = text.layout_size_for_width(Some(42.0))[1];
+        assert!(narrow > wide);
+        assert!(wide >= 3.0 * 16.0);
+        let mut assets = Assets::new(None);
+        let sprite = crate::save::visual::Visual::Design(text.clone()).resolve_with_wrap(
+            Path::new("."),
+            &mut assets,
+            Some(42.0),
+        )?;
+        assert_eq!(sprite.size, [256.0, narrow]);
+        assert_eq!(text.text_wrap, 0.0);
         Ok(())
     }
 }

@@ -22,6 +22,12 @@ use crate::{
 const MAX_ON_DEMAND_ASSETS: usize = 4096;
 const MAX_ON_DEMAND_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Stages scripted preview assets using the same project-relative paths as exports.
+pub(super) fn stage_preview_assets(root: &Path, output: &Path) -> Result<()> {
+    let canonical = root.canonicalize()?;
+    Assets::new(&canonical, output).stage_on_demand_from(root)
+}
+
 /// Exports with the target and runtime derived from the compiling host.
 pub(super) fn export(project: &Project, includes: &[PathBuf], output: &Path) -> Result<()> {
     export_to(project, includes, output, None, None)
@@ -520,12 +526,7 @@ impl<'a> Assets<'a> {
         prefab: bool,
     ) -> Result<()> {
         for node in nodes {
-            for path in node
-                .sprite
-                .iter_mut()
-                .map(|sprite| &mut sprite.png)
-                .chain(node.visual.as_mut().and_then(|visual| visual.asset_mut()))
-            {
+            for path in node.visual_assets_mut() {
                 let target = self.file(&directory.join(&*path))?;
                 *path = if prefab {
                     PathBuf::from(target.file_name().context("Missing packaged asset name")?)
@@ -571,6 +572,47 @@ fn on_demand_asset(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checks that packaged prefabs can resolve both unbaked Noise layers and spatial PNGs.
+    #[test]
+    fn prefab_exports_rewrite_layered_material_assets() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let output = tempfile::tempdir()?;
+        let prefab: PrefabFile = serde_json::from_str(
+            r#"{"version":1,"nodes":[{"name":"Cube","spatial":{"role":"cube",
+                "texture":"base.png","noise":{"size":[1,1],
+                "layers":[{"texture":"overlay.png"}]}}}]}"#,
+        )?;
+        let base = image::Rgba([11, 22, 33, 255]);
+        let overlay = image::Rgba([222, 111, 0, 255]);
+        for (filename, color) in [("base.png", base), ("overlay.png", overlay)] {
+            image::RgbaImage::from_pixel(1, 1, color).save(project.path().join(filename))?;
+        }
+        let path = project.path().join("cube.prefab");
+        prefab.save(&path)?;
+        let prefabs = Assets::new(project.path(), output.path()).prefab(&path)?;
+        let packed_path = output.path().join(prefabs);
+        let packed = PrefabFile::load(&packed_path)?;
+        let spatial = packed.nodes[0]
+            .spatial
+            .as_ref()
+            .context("Missing material")?;
+        let directory = packed_path.parent().context("Missing data directory")?;
+        let material = spatial.texture.as_ref().context("Missing base PNG")?;
+        assert_eq!(
+            image::open(directory.join(material))?
+                .into_rgba8()
+                .get_pixel(0, 0),
+            &base
+        );
+        let layered = spatial
+            .noise
+            .as_ref()
+            .context("Missing noise")?
+            .render_with_assets(directory, &mut engine_core::assets::Assets::new(None))?;
+        assert_eq!(layered.get_pixel(0, 0), &overlay);
+        Ok(())
+    }
 
     #[test]
     fn on_demand_assets_keep_project_paths() -> Result<()> {
