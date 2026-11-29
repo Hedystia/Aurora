@@ -167,6 +167,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         .cloned()
         .collect();
     let root = editor.project.root.clone();
+    let previous_design_size = editor.project.design_size(selected);
     let parent = editor.project.document.nodes[selected].parent;
     let parent_name = parent
         .and_then(|index| names.get(index).cloned())
@@ -290,12 +291,12 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
         let mut remove_sprite = false;
         if let Some(sprite) = &mut editor.project.document.nodes[selected].sprite {
             ui.collapsing(strings::SPRITE_NODE, |ui| {
-                let response = ui.button(sprite.png.display().to_string());
-                if let Some(payload) = response.dnd_release_payload::<Drag>()
-                    && let Drag::Asset(path) = payload.as_ref()
-                {
-                    sprite_drop = Some(path.clone());
-                }
+                sprite_drop = asset_drop(
+                    ui,
+                    &sprite.png.display().to_string(),
+                    &["png"],
+                    &editor.project.root,
+                );
                 changed |= pair(ui, strings::SIZE, &mut sprite.size);
                 for size in &mut sprite.size {
                     *size = size.max(1.0);
@@ -303,12 +304,7 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
                 remove_sprite = ui.button(strings::REMOVE).clicked();
             });
         } else if editor.project.document.nodes[selected].visual.is_none() {
-            let response = ui.button(strings::DROP_PNG);
-            if let Some(payload) = response.dnd_release_payload::<Drag>()
-                && let Drag::Asset(path) = payload.as_ref()
-            {
-                sprite_drop = Some(path.clone());
-            }
+            sprite_drop = asset_drop(ui, strings::DROP_PNG, &["png"], &editor.project.root);
         }
         if let Some(path) = sprite_drop {
             let result = editor.project.drop_sprite(Some(selected), &path);
@@ -433,7 +429,11 @@ pub(super) fn show(ui: &mut Ui, editor: &mut Editor) {
     }
     if changed {
         editor.project.changed();
-        editor.project.apply_auto_layout(selected);
+        if let Some(previous) = previous_design_size {
+            editor.project.design_size_changed(selected, previous);
+        } else {
+            editor.project.reflow_design(selected);
+        }
     }
 }
 
@@ -543,6 +543,7 @@ fn gameplay(ui: &mut Ui, editor: &mut Editor, selected: usize) -> bool {
     changed
 }
 
+/// Returns a project-relative asset path from a drop or the native file picker.
 fn asset_drop(
     ui: &mut Ui,
     label: &str,
@@ -550,8 +551,15 @@ fn asset_drop(
     root: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     let response = ui.button(label);
+    let error_id = response.id.with("asset-picker-error");
+    let accepts_path = |path: &std::path::Path| {
+        extensions.is_empty()
+            || extensions
+                .iter()
+                .any(|suffix| extension(path).eq_ignore_ascii_case(suffix))
+    };
     let valid = |payload: &Drag| match payload {
-        Drag::Asset(path) => extensions.contains(&extension(path)),
+        Drag::Asset(path) => accepts_path(path),
         _ => false,
     };
     if let Some(payload) = response.dnd_hover_payload::<Drag>() {
@@ -571,24 +579,40 @@ fn asset_drop(
         response
             .dnd_release_payload::<Drag>()
             .and_then(|payload| match payload.as_ref() {
-                Drag::Asset(path) if valid(payload.as_ref()) => {
-                    Some(path.strip_prefix(root).unwrap_or(path).to_path_buf())
-                }
+                Drag::Asset(path) if accepts_path(path) => Some(path.clone()),
                 _ => None,
             });
-    if dropped.is_some() {
-        return dropped;
-    }
-    if ui.small_button(strings::BROWSE).clicked() {
-        let mut dialog = rfd::FileDialog::new();
+    let selected = dropped.or_else(|| {
+        if !response.clicked() {
+            return None;
+        }
+        let mut dialog = rfd::FileDialog::new().set_directory(root);
         if !extensions.is_empty() {
-            dialog = dialog.add_filter("Images", extensions);
+            dialog = dialog.add_filter("Supported files", extensions);
         }
-        if let Some(path) = dialog.pick_file() {
-            return Some(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+        dialog.pick_file().filter(|path| accepts_path(path))
+    });
+    let selected = selected.and_then(|path| {
+        let result = if extensions == ["png"] {
+            crate::assets_browser::project_png(root, &path)
+        } else {
+            Ok(path.strip_prefix(root).unwrap_or(&path).to_path_buf())
+        };
+        match result {
+            Ok(path) => {
+                ui.data_mut(|data| data.remove::<String>(error_id));
+                Some(path)
+            }
+            Err(error) => {
+                ui.data_mut(|data| data.insert_temp(error_id, format!("{error:#}")));
+                None
+            }
         }
+    });
+    if let Some(error) = ui.data(|data| data.get_temp::<String>(error_id)) {
+        ui.colored_label(theme::REJECT, error);
     }
-    None
+    selected
 }
 
 fn entry_list(ui: &mut Ui, paths: &mut Vec<std::path::PathBuf>) -> bool {
