@@ -159,6 +159,12 @@ impl Prefab {
                 scene.world.remove_one::<Sprite>(entity)?;
             }
         }
+        for &id in &ids {
+            scene.layout_children(id)?;
+        }
+        if let Some(parent) = parent {
+            scene.layout_children(parent)?;
+        }
         let mut enter = Vec::new();
         let mut ready = Vec::new();
         if scene.active {
