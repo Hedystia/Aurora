@@ -87,6 +87,9 @@ fn row(
         vec2(ui.available_width(), theme::ROW_HEIGHT),
         Sense::click_and_drag(),
     );
+    if editor.delete_nodes(&response, false) {
+        return;
+    }
     let painter = ui.painter().clone();
     icons::row_background(
         ui,
@@ -213,6 +216,7 @@ fn row(
     if eye.clicked() {
         toggle_active(editor, index);
     } else if response.clicked() {
+        response.request_focus();
         if ui.input(|input| input.modifiers.command) {
             if editor.project.group_selection.is_empty() {
                 editor
