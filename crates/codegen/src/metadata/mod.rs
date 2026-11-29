@@ -349,8 +349,9 @@ fn pattern_binds_name(pattern: tree_sitter::Node<'_>, name: &str, source: &str) 
 /// TypeScript declarations for the public game scripting SDK.
 pub const SDK_DECLARATIONS: &str = include_str!("../sdk.d.ts");
 /// SDK declaration modules referenced by [`SDK_DECLARATIONS`].
-pub const SDK_MODULES: [(&str, &str); 4] = [
+pub const SDK_MODULES: [(&str, &str); 5] = [
     ("index.d.ts", include_str!("../sdk/index.d.ts")),
+    ("design.d.ts", include_str!("../sdk/design.d.ts")),
     ("events.d.ts", include_str!("../sdk/events.d.ts")),
     ("resources.d.ts", include_str!("../sdk/resources.d.ts")),
     ("scheduler.d.ts", include_str!("../sdk/scheduler.d.ts")),
@@ -452,6 +453,7 @@ pub fn protocol_typescript() -> Result<String> {
         script_api::Kind::OverlapQuery,
         script_api::Kind::OverlapHit,
         script_api::Kind::SetCamera3D,
+        script_api::Kind::SetDesign,
     ] {
         writeln!(protocol, "export const kind{kind:?} = {};", kind as u32)?;
     }
