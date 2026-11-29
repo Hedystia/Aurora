@@ -1,14 +1,12 @@
 //! Authored 2D collider outlines in the scene viewport.
 
-use egui::{Color32, Painter, Pos2, Stroke, vec2};
-use engine_core::{physics2d::Collider2D, scene::NodeState};
+use egui::{Color32, Painter, Pos2, Stroke};
+use engine_core::physics2d::Collider2D;
 
+/// Projects the collider through the same view mapping as scene content.
 pub(super) fn outline(
     painter: &Painter,
-    _nodes: &[NodeState],
-    node: &NodeState,
-    origin: Pos2,
-    scale: f32,
+    project: impl Fn([f32; 2]) -> Pos2,
     collider: &Collider2D,
 ) {
     let local_points = match collider {
@@ -26,14 +24,7 @@ pub(super) fn outline(
             .collect(),
         Collider2D::Polygon { points } => points.clone(),
     };
-    let base = node.world.point([0.0; 2]);
-    let points = local_points
-        .into_iter()
-        .map(|point| {
-            let world = node.world.point(point);
-            origin + vec2((world[0] - base[0]) * scale, -(world[1] - base[1]) * scale)
-        })
-        .collect();
+    let points = local_points.into_iter().map(project).collect();
     painter.add(egui::Shape::closed_line(
         points,
         Stroke::new(1.5, Color32::from_rgb(240, 182, 91)),
