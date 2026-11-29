@@ -578,8 +578,11 @@ pub(super) fn remove(root: &Path, path: &Path) -> Result<()> {
 pub(super) fn save_generated(root: &Path, name: &str, image: &image::RgbaImage) -> Result<PathBuf> {
     let directory = root.join("assets");
     fs::create_dir_all(&directory)?;
+    confine(root, &directory.join("generated.png"))?;
     let target = files::copy_name(&directory.join(format!("{name}.png")));
-    image.save(&target)?;
+    let mut image_file = tempfile::NamedTempFile::new_in(&directory)?;
+    image.write_to(&mut image_file, image::ImageFormat::Png)?;
+    image_file.persist_noclobber(&target)?;
     Ok(target)
 }
 
@@ -595,7 +598,34 @@ pub(super) fn import(root: &Path, source: &Path) -> Result<()> {
     let assets = root.join("assets");
     fs::create_dir_all(&assets)?;
     let target = assets.join(source.file_name().context("Asset filename is missing")?);
-    let mut temporary = tempfile::NamedTempFile::new_in(&assets)?;
+    import_file(source, &target)
+}
+
+/// Returns a project-relative PNG, importing a validated external selection if necessary.
+pub(super) fn project_png(root: &Path, path: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let source = root.join(path).canonicalize()?;
+    ensure!(source.is_file(), "PNG selection must be a file");
+    engine_core::assets::Assets::new(None).import_file(&source)?;
+    if let Ok(relative) = source.strip_prefix(&root) {
+        return Ok(relative.to_path_buf());
+    }
+    let assets = root.join("assets");
+    fs::create_dir_all(&assets)?;
+    ensure!(
+        assets.canonicalize()?.starts_with(&root),
+        "Asset directory escapes the project"
+    );
+    let filename = path.file_name().context("Asset filename is missing")?;
+    let target = files::copy_name(&assets.join(filename).with_extension("png"));
+    import_file(&source, &target)?;
+    Ok(target.strip_prefix(&root)?.to_path_buf())
+}
+
+/// Copies a selected asset into place without replacing an existing file.
+fn import_file(source: &Path, target: &Path) -> Result<()> {
+    let directory = target.parent().context("Asset path has no parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     std::io::copy(&mut fs::File::open(source)?, &mut temporary)?;
     temporary.persist_noclobber(target)?;
     Ok(())
